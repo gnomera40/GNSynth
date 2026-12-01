@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<devices>
+    <device manufacturer="Pixel Prints" product="GNSynth Virtual MIDI" name="GNSynth Virtual MIDI" version="1">
+        <output-port name="GNSynth MIDI OUT 1" />
+        <output-port name="GNSynth MIDI OUT 2" />
+        <output-port name="GNSynth MIDI OUT 3" />
+        <output-port name="GNSynth MIDI OUT 4" />
+    </device>
+</devices>

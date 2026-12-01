@@ -1,0 +1,29 @@
+[package]
+name = "pixel-synth"
+version = "0.6.7"
+description = "Pixel Synth desktop MIDI synthesizer"
+authors = ["Pixel Synth"]
+edition = "2021"
+
+[lib]
+name = "pixel_synth_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libloading = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+midly = "0.5"
+tiny_http = "0.12"
+rand = "0.8"
+pbkdf2 = "0.12"
+sha2 = "0.10"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+cpal = "0.15"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

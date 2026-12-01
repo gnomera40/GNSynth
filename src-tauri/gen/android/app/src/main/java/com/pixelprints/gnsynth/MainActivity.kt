@@ -1,0 +1,587 @@
+package com.pixelprints.gnsynth
+
+import android.content.Intent
+import android.database.Cursor
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Environment
+import android.net.Uri
+import android.os.Bundle
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.concurrent.Executors
+import org.json.JSONObject
+
+class MainActivity : TauriActivity() {
+  private val alphaDiagnostics by lazy { AlphaDiagnostics(applicationContext) }
+  private val localNetworkPermission = "android.permission.ACCESS_LOCAL_NETWORK"
+  private var pendingLocalNetworkCallback: String? = null
+  private val localNetworkLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    val callbackId = pendingLocalNetworkCallback ?: return@registerForActivityResult
+    pendingLocalNetworkCallback = null
+    sendPickerResult(callbackId, null, if (granted) null else "Allow local network access in Android settings to send Wi-Fi MIDI.")
+  }
+  private lateinit var folderPickerLauncher: ActivityResultLauncher<Uri?>
+  private lateinit var midiZipPickerLauncher: ActivityResultLauncher<Array<String>>
+  private lateinit var soundFontPickerLauncher: ActivityResultLauncher<Array<String>>
+  private var pendingFolderCallback: String? = null
+  private var pendingMidiZipCallback: String? = null
+  private var pendingSoundFontCallback: String? = null
+  private var pendingStorageCallback: String? = null
+  private var pendingSharedMidiImport: String? = null
+  private val storageSettingsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+    finishStorageRequest()
+  }
+  private val legacyStorageLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+    finishStorageRequest()
+  }
+  private val sharedMidiPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+    val callbackId = pendingSharedMidiImport ?: return@registerForActivityResult
+    pendingSharedMidiImport = null
+    pickerExecutor.execute {
+      try {
+        sendPickerResult(callbackId, if (uris.isEmpty()) null else importSharedMidiFiles(uris), null)
+      } catch (error: Exception) {
+        sendPickerResult(callbackId, null, error.message ?: "Could not import MIDI files.")
+      }
+    }
+  }
+  private var pickerWebView: WebView? = null
+  private val sectionBackCallback = object : OnBackPressedCallback(true) {
+    private var waitingForWebView = false
+
+    override fun handleOnBackPressed() {
+      val webView = pickerWebView ?: return
+      if (waitingForWebView) return
+
+      waitingForWebView = true
+      webView.evaluateJavascript("window.__gnsynthHandleAndroidBack?.() === true") { handled ->
+        waitingForWebView = false
+        if (handled == "true" || isFinishing || isDestroyed || pickerWebView !== webView) {
+          return@evaluateJavascript
+        }
+        isEnabled = false
+        try {
+          onBackPressedDispatcher.onBackPressed()
+        } finally {
+          isEnabled = true
+        }
+      }
+    }
+  }
+  private val pickerExecutor = Executors.newSingleThreadExecutor()
+  private val displayPreferences by lazy { getSharedPreferences("display", Context.MODE_PRIVATE) }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    AndroidMidiPlayback.start()
+    applySystemBarVisibility()
+
+    // Android's Storage Access Framework returns content:// URIs. Copy the
+    // selected files into app-private storage so the existing Rust engine can
+    // continue using ordinary filesystem paths without changing desktop code.
+    folderPickerLauncher =
+      registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val callbackId = pendingFolderCallback
+        pendingFolderCallback = null
+        if (callbackId == null) return@registerForActivityResult
+        if (uri == null) {
+          sendPickerResult(callbackId, null, null)
+        } else {
+          pickerExecutor.execute {
+            try {
+              try {
+                contentResolver.takePersistableUriPermission(
+                  uri,
+                  Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+              } catch (_: SecurityException) {
+                // We copy immediately; a persistable grant is not required.
+              }
+              val localPath = copyMidiFolder(uri)
+              sendPickerResult(callbackId, localPath, null)
+            } catch (error: Exception) {
+              sendPickerResult(callbackId, null, error.message ?: "Could not import this MIDI folder.")
+            }
+          }
+        }
+      }
+
+    midiZipPickerLauncher =
+      registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val callbackId = pendingMidiZipCallback
+        pendingMidiZipCallback = null
+        if (callbackId == null) return@registerForActivityResult
+        if (uri == null) {
+          sendPickerResult(callbackId, null, null)
+        } else {
+          pickerExecutor.execute {
+            try {
+              val localPath = copyMidiZip(uri)
+              sendPickerResult(callbackId, localPath, null)
+            } catch (error: Exception) {
+              sendPickerResult(callbackId, null, error.message ?: "Could not import this MIDI ZIP archive.")
+            }
+          }
+        }
+      }
+
+    soundFontPickerLauncher =
+      registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val callbackId = pendingSoundFontCallback
+        pendingSoundFontCallback = null
+        if (callbackId == null) return@registerForActivityResult
+        if (uri == null) {
+          sendPickerResult(callbackId, null, null)
+        } else {
+          pickerExecutor.execute {
+            try {
+              val localPath = copySoundFont(uri)
+              sendPickerResult(callbackId, localPath, null)
+            } catch (error: Exception) {
+              sendPickerResult(callbackId, null, error.message ?: "Could not import this SoundFont.")
+            }
+          }
+        }
+      }
+  }
+
+  private fun isStatusBarHidden(): Boolean = displayPreferences.getBoolean("hideStatusBar", true)
+
+  private fun applySystemBarVisibility() {
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    controller.hide(WindowInsetsCompat.Type.navigationBars())
+    if (isStatusBarHidden()) {
+      controller.hide(WindowInsetsCompat.Type.statusBars())
+    } else {
+      controller.show(WindowInsetsCompat.Type.statusBars())
+    }
+    pickerWebView?.post { publishStatusBarOverlap() }
+  }
+
+  private fun publishStatusBarOverlap() {
+    val webView = pickerWebView ?: return
+    val decor = window.decorView
+    val statusBarHeight = ViewCompat.getRootWindowInsets(decor)
+      ?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars())?.top ?: 0
+    val decorPosition = IntArray(2)
+    val webPosition = IntArray(2)
+    decor.getLocationOnScreen(decorPosition)
+    webView.getLocationOnScreen(webPosition)
+    val overlap = (decorPosition[1] + statusBarHeight - webPosition[1]).coerceAtLeast(0)
+    val cssPixels = overlap / resources.displayMetrics.density
+    webView.evaluateJavascript(
+      "document.documentElement?.style.setProperty('--android-status-bar-overlap', '${cssPixels}px');",
+      null
+    )
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) applySystemBarVisibility()
+  }
+
+  override fun onResume() {
+    super.onResume()
+    applySystemBarVisibility()
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    pickerWebView = webView
+    webView.isVerticalScrollBarEnabled = false
+    webView.isHorizontalScrollBarEnabled = false
+    webView.addJavascriptInterface(AndroidPickerBridge(), "GNSynthAndroid")
+    webView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> publishStatusBarOverlap() }
+    sectionBackCallback.remove()
+    onBackPressedDispatcher.addCallback(this, sectionBackCallback)
+  }
+
+  inner class AndroidPickerBridge {
+    @JavascriptInterface
+    fun isAlphaDiagnosticsAvailable(): Boolean = alphaDiagnostics.isAvailable()
+
+    @JavascriptInterface
+    fun isAlphaDiagnosticsEnabled(): Boolean = alphaDiagnostics.isEnabled()
+
+    @JavascriptInterface
+    fun isAlphaDiagnosticsNoticePending(): Boolean = alphaDiagnostics.isNoticePending()
+
+    @JavascriptInterface
+    fun setAlphaDiagnosticsEnabled(enabled: Boolean): Boolean = alphaDiagnostics.setEnabled(enabled)
+
+    @JavascriptInterface
+    fun reportAlphaStartup(report: String) {
+      alphaDiagnostics.report(report)
+    }
+
+    @JavascriptInterface
+    fun pickSharedMidiFiles(callbackId: String) {
+      runOnUiThread {
+        pendingSharedMidiImport = callbackId
+        try {
+          sharedMidiPicker.launch(arrayOf("*/*"))
+        } catch (error: Exception) {
+          pendingSharedMidiImport = null
+          sendPickerResult(callbackId, null, error.message ?: "Could not open the MIDI picker.")
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun getSharedMidiFolder(callbackId: String) = sendSharedMidiFolder(callbackId)
+
+    @JavascriptInterface
+    fun requestMidiStorage(callbackId: String) {
+      runOnUiThread {
+        if (hasMidiStorageAccess()) {
+          sendSharedMidiFolder(callbackId)
+        } else {
+          pendingStorageCallback = callbackId
+          try {
+            if (Build.VERSION.SDK_INT >= 30) {
+              storageSettingsLauncher.launch(Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.fromParts("package", packageName, null)
+              ))
+            } else {
+              legacyStorageLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+          } catch (error: Exception) {
+            pendingStorageCallback = null
+            sendPickerResult(callbackId, null, error.message ?: "Could not open storage settings.")
+          }
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun prepareStarterLibrary(callbackId: String) {
+      pickerExecutor.execute {
+        try {
+          sendPickerResult(callbackId, copyStarterLibrary(), null)
+        } catch (error: Exception) {
+          sendPickerResult(callbackId, null, error.message ?: "Could not copy the bundled MIDI library.")
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun requestLocalNetworkAccess(callbackId: String) {
+      runOnUiThread {
+        if (Build.VERSION.SDK_INT < 37 || applicationInfo.targetSdkVersion < 37 ||
+          checkSelfPermission(localNetworkPermission) == PackageManager.PERMISSION_GRANTED) {
+          sendPickerResult(callbackId, null, null)
+        } else {
+          pendingLocalNetworkCallback = callbackId
+          localNetworkLauncher.launch(localNetworkPermission)
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun getStatusBarHidden(): Boolean = isStatusBarHidden()
+
+    @JavascriptInterface
+    fun refreshStatusBarOverlap() {
+      runOnUiThread { publishStatusBarOverlap() }
+    }
+
+    @JavascriptInterface
+    fun setStatusBarHidden(hidden: Boolean) {
+      displayPreferences.edit().putBoolean("hideStatusBar", hidden).apply()
+      runOnUiThread { applySystemBarVisibility() }
+    }
+
+    @JavascriptInterface
+    fun pickMidiFolder(callbackId: String) {
+      runOnUiThread {
+        pendingFolderCallback = callbackId
+        folderPickerLauncher.launch(null)
+      }
+    }
+
+    @JavascriptInterface
+    fun pickMidiZip(callbackId: String) {
+      runOnUiThread {
+        pendingMidiZipCallback = callbackId
+        midiZipPickerLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+      }
+    }
+
+    @JavascriptInterface
+    fun pickSoundFont(callbackId: String) {
+      runOnUiThread {
+        pendingSoundFontCallback = callbackId
+        soundFontPickerLauncher.launch(arrayOf("*/*"))
+      }
+    }
+  }
+
+  private fun sendPickerResult(callbackId: String, path: String?, error: String?) {
+    val payload = JSONObject()
+      .put("id", callbackId)
+      .put("path", path ?: JSONObject.NULL)
+      .put("error", error ?: JSONObject.NULL)
+      .toString()
+
+    runOnUiThread {
+      pickerWebView?.evaluateJavascript(
+        "window.__gnsynthAndroidPickerResult && window.__gnsynthAndroidPickerResult($payload);",
+        null
+      )
+    }
+  }
+
+  private fun hasMidiStorageAccess(): Boolean = if (Build.VERSION.SDK_INT >= 30) {
+    Environment.isExternalStorageManager()
+  } else {
+    checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+  }
+
+  private fun finishStorageRequest() {
+    val callbackId = pendingStorageCallback ?: return
+    pendingStorageCallback = null
+    sendSharedMidiFolder(callbackId)
+  }
+
+  private fun sendSharedMidiFolder(callbackId: String) {
+    pickerExecutor.execute {
+      try {
+        sendPickerResult(callbackId, sharedMidiDirectory()?.absolutePath, null)
+      } catch (error: Exception) {
+        sendPickerResult(callbackId, null, error.message ?: "Could not open the shared MIDI folder.")
+      }
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun sharedMidiDirectory(): File? {
+    if (!hasMidiStorageAccess()) return null
+    val directory = File(Environment.getExternalStorageDirectory(), "GNSynth/Midi Files")
+    if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+      throw IOException("Could not create GNSynth/Midi Files.")
+    }
+    return directory
+  }
+
+  private fun importSharedMidiFiles(uris: List<Uri>): String {
+    val directory = sharedMidiDirectory() ?: throw IOException("Allow storage access first.")
+    val files = uris.map { uri ->
+      val name = queryDisplayName(uri) ?: throw IOException("Could not read the MIDI filename.")
+      if (name.substringAfterLast('.', "").lowercase() !in setOf("mid", "midi")) {
+        throw IOException("Select .mid or .midi files.")
+      }
+      uri to safeName(name)
+    }
+    for ((uri, name) in files) {
+      val destination = uniqueDestination(directory, name)
+      val pending = File.createTempFile("import-", ".part", directory)
+      try {
+        val source = contentResolver.openInputStream(uri) ?: throw IOException("Could not open $name.")
+        source.use { input -> pending.outputStream().use { input.copyTo(it) } }
+        if (!pending.renameTo(destination)) throw IOException("Could not save $name.")
+      } finally {
+        pending.delete()
+      }
+    }
+    return directory.absolutePath
+  }
+
+  private fun copyMidiFolder(treeUri: Uri): String {
+    val documentId = DocumentsContract.getTreeDocumentId(treeUri)
+    val folderLabel = documentId.substringAfterLast(':').substringAfterLast('/')
+      .ifBlank { "MIDI Library" }
+    val target = File(
+      filesDir,
+      "GNSynth/MIDI Libraries/${safeName(folderLabel)}"
+    )
+
+    // Re-importing the same folder refreshes its local snapshot rather than
+    // leaving deleted source songs in the indexed library.
+    if (target.exists() && !target.deleteRecursively()) {
+      throw IOException("Could not refresh the existing imported MIDI folder.")
+    }
+    if (!target.mkdirs() && !target.isDirectory) {
+      throw IOException("Could not create GNSynth's local MIDI library folder.")
+    }
+
+    val copied = copyMidiChildren(treeUri, documentId, target)
+    if (copied == 0) {
+      target.deleteRecursively()
+      throw IOException("No .mid or .midi files were found in the selected folder.")
+    }
+    return target.absolutePath
+  }
+
+  private fun copyMidiChildren(treeUri: Uri, parentDocumentId: String, target: File): Int {
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+      treeUri,
+      parentDocumentId
+    )
+    val projection = arrayOf(
+      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+      DocumentsContract.Document.COLUMN_MIME_TYPE
+    )
+
+    var copied = 0
+    val cursor: Cursor = contentResolver.query(
+      childrenUri,
+      projection,
+      null,
+      null,
+      null
+    ) ?: throw IOException("Android could not read the selected folder.")
+
+    cursor.use { rows ->
+      val idColumn = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+      val nameColumn = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+      val mimeColumn = rows.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+
+      while (rows.moveToNext()) {
+        val childId = rows.getString(idColumn) ?: continue
+        val displayName = rows.getString(nameColumn) ?: "Untitled"
+        val mimeType = rows.getString(mimeColumn) ?: ""
+
+        if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+          copied += copyMidiChildren(treeUri, childId, target)
+        } else {
+          val extension = displayName.substringAfterLast('.', "").lowercase()
+          if (extension == "mid" || extension == "midi") {
+            val sourceUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+            val destination = uniqueDestination(target, safeName(displayName))
+            val input = contentResolver.openInputStream(sourceUri)
+              ?: throw IOException("Could not open $displayName.")
+            input.use { source ->
+              FileOutputStream(destination).use { output -> source.copyTo(output) }
+            }
+            copied++
+          }
+        }
+      }
+    }
+    return copied
+  }
+
+  private fun copyStarterLibrary(): String = synchronized(MainActivity::class.java) {
+    val directory = File(filesDir, "GNSynth/Bundled MIDI")
+    val archive = File(directory, "starter-library.zip")
+    if (!archive.isFile) {
+      if (!directory.isDirectory && !directory.mkdirs()) {
+        throw IOException("Could not create the bundled MIDI library folder.")
+      }
+      val pending = File(directory, "starter-library.zip.part")
+      try {
+        assets.open("midi/starter-library.zip").use { source ->
+          pending.outputStream().buffered().use { output -> source.copyTo(output, 128 * 1024) }
+        }
+        if (!pending.renameTo(archive)) {
+          throw IOException("Could not save the bundled MIDI library.")
+        }
+      } finally {
+        pending.delete()
+      }
+    }
+    archive.absolutePath
+  }
+
+  private fun copyMidiZip(uri: Uri): String {
+    val displayName = queryDisplayName(uri) ?: "MIDI Library.zip"
+    if (!displayName.lowercase().endsWith(".zip")) {
+      throw IOException("Please select a .zip MIDI archive.")
+    }
+    val directory = File(filesDir, "GNSynth/MIDI Archives")
+    if (!directory.exists() && !directory.mkdirs()) {
+      throw IOException("Could not create GNSynth's MIDI Archives folder.")
+    }
+    val destination = File(directory, safeName(displayName))
+    val input = contentResolver.openInputStream(uri)
+      ?: throw IOException("Android could not open the selected ZIP archive.")
+    input.use { source ->
+      FileOutputStream(destination, false).use { output -> source.copyTo(output) }
+    }
+    return destination.absolutePath
+  }
+
+  private fun copySoundFont(uri: Uri): String {
+    val displayName = queryDisplayName(uri) ?: "SoundFont.sf2"
+    val extension = displayName.substringAfterLast('.', "").lowercase()
+    if (extension != "sf2" && extension != "sf3") {
+      throw IOException("Please select an .sf2 or .sf3 SoundFont file.")
+    }
+
+    val directory = File(filesDir, "GNSynth/SoundFonts")
+    if (!directory.exists() && !directory.mkdirs()) {
+      throw IOException("Could not create GNSynth's SoundFonts folder.")
+    }
+
+    val destination = File(directory, safeName(displayName))
+    val input = contentResolver.openInputStream(uri)
+      ?: throw IOException("Android could not open the selected SoundFont.")
+    input.use { source ->
+      FileOutputStream(destination, false).use { output -> source.copyTo(output) }
+    }
+    return destination.absolutePath
+  }
+
+  private fun queryDisplayName(uri: Uri): String? {
+    val cursor = contentResolver.query(
+      uri,
+      arrayOf(OpenableColumns.DISPLAY_NAME),
+      null,
+      null,
+      null
+    ) ?: return null
+
+    cursor.use {
+      return if (it.moveToFirst()) {
+        it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+      } else {
+        null
+      }
+    }
+  }
+
+  private fun uniqueDestination(directory: File, fileName: String): File {
+    val original = File(fileName)
+    val extension = original.extension
+    val baseName = original.nameWithoutExtension
+    var candidate = File(directory, fileName)
+    var suffix = 2
+    while (candidate.exists()) {
+      val nextName = if (extension.isEmpty()) {
+        "$baseName ($suffix)"
+      } else {
+        "$baseName ($suffix).$extension"
+      }
+      candidate = File(directory, nextName)
+      suffix++
+    }
+    return candidate
+  }
+
+  private fun safeName(value: String): String {
+    val leaf = File(value).name
+    return leaf.replace(Regex("[^A-Za-z0-9._() -]"), "_").ifBlank { "ImportedFile" }
+  }
+
+  override fun onDestroy() {
+    pickerExecutor.shutdown()
+    super.onDestroy()
+  }
+}

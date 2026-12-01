@@ -1,0 +1,614 @@
+/* Palette roles shared by the workstation, dialogs and mobile drawers. */
+:root {
+  color-scheme: dark;
+  --canvas: #151515;
+  --surface: #191d23;
+  --panel: #212730;
+  --control: #282f39;
+  --hover: #323c49;
+  --text: #f0f3f6;
+  --muted: #aab6c4;
+  --line: #546173;
+  --accent: #ffad64;
+  --accent-fill: #ed8627;
+  --on-accent: #201206;
+  --selected: #3e2c20;
+  --selected-text: #ffd0a6;
+  --danger: #ffb5b6;
+  --danger-panel: #482629;
+  --success: #a9e4c3;
+  --success-panel: #203a2f;
+}
+
+:root[data-theme="light"] {
+  --canvas: #eef1f5;
+  --surface: #fcfdff;
+  --panel: #f0f3f7;
+  --control: #ffffff;
+  --hover: #e3e9f0;
+  --text: #202b36;
+  --muted: #4b5b6c;
+  --line: #a0adbd;
+  --accent: #86440e;
+  --accent-fill: #934b14;
+  --on-accent: #fff;
+  --selected: #fae6d5;
+  --selected-text: #713708;
+  --danger: #8a282e;
+  --danger-panel: #f8e0e1;
+  --success: #205c41;
+  --success-panel: #deefe5;
+}
+
+:root[data-theme="amoled"] {
+  --canvas: #000;
+  --surface: #000;
+  --panel: #101010;
+  --control: #181818;
+  --hover: #242424;
+  --text: #f5f5f5;
+  --muted: #b5b5b5;
+  --line: #606060;
+  --selected: #312015;
+  --success-panel: #182b21;
+  --danger-panel: #351d20;
+}
+
+:root[data-theme="aosp-light"] {
+  --canvas: #f0f3fa;
+  --surface: #f9f9ff;
+  --panel: #e9eef8;
+  --control: #fdfdff;
+  --hover: #dfe7f5;
+  --text: #191c23;
+  --muted: #434752;
+  --line: #8d97a9;
+  --accent: #294f90;
+  --accent-fill: #375d9e;
+  --on-accent: #fff;
+  --selected: #d8e5ff;
+  --selected-text: #173970;
+  --danger: #8b2528;
+  --danger-panel: #ffdad9;
+  --success: #235b45;
+  --success-panel: #d1eddf;
+}
+
+:root[data-theme="aosp-dark"] {
+  --canvas: #10131a;
+  --surface: #161a23;
+  --panel: #202531;
+  --control: #292f3d;
+  --hover: #333b4c;
+  --text: #e5e8f3;
+  --muted: #bfc7d8;
+  --line: #65718a;
+  --accent: #adc7ff;
+  --accent-fill: #adc7ff;
+  --on-accent: #132f60;
+  --selected: #294575;
+  --selected-text: #e1eaff;
+  --danger: #ffb4ab;
+  --danger-panel: #4b2627;
+  --success: #a9dec5;
+  --success-panel: #1c3c32;
+}
+
+:root[data-color-scheme="light"] { color-scheme: light; }
+
+:root[data-theme],
+:root[data-theme] body { background: var(--canvas); color: var(--text); }
+@media (max-width: 900px) {
+  :root[data-theme],
+  :root[data-theme] body {
+    background: var(--surface);
+  }
+}
+:root[data-theme] :is(.app-shell, .top-playback-dock .dock-song strong, .playlist-track-title, .song-title) {
+  color: var(--text);
+}
+
+/* Drawers and overlays have additional mobile rules in the base stylesheet. */
+:root[data-theme] :is(
+  .workspace-panels .lyrics-workspace, .workspace-panels .lyrics-screen,
+  .workspace-panels .playlist-panel, .workspace-panels .mixer-section,
+  .mobile-controls-panel, .top-song-menu, .queue-modal, .confirm-dialog, .playlist-tools-popover,
+  .played-songs-dialog, .app-toast
+) {
+  background: var(--surface) !important;
+  border-color: var(--line) !important;
+  color: var(--text);
+}
+
+:root[data-theme] .preferences-overlay .preferences-window {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--line);
+}
+:root[data-theme] .preferences-window :is(.preferences-header, .preferences-sidebar, .preferences-footer) {
+  background: var(--panel);
+  border-color: var(--line);
+}
+:root[data-theme] .preferences-window :is(.top-soundfont-menu, .top-profile-content, .top-audio-menu) {
+  background: transparent;
+  color: inherit;
+}
+:root[data-theme] .preferences-window :is(.preferences-setting-card, .profile-entry, .soundfont-priority-row, .beat-sync-panel, .output-sync-panel, .audio-device-note, .control-field) {
+  background: var(--panel);
+  color: var(--text);
+  border-color: var(--line);
+}
+:root[data-theme] .preferences-window .preferences-sidebar button.active {
+  background: var(--selected);
+  border-color: var(--accent);
+  color: var(--selected-text);
+  box-shadow: inset 3px 0 var(--accent);
+}
+:root[data-theme] :is(.preferences-window .profile-entry-active, .preferences-window .soundfont-enable[aria-checked="true"]) {
+  background: var(--success-panel);
+  color: var(--success);
+  border-color: var(--success);
+}
+
+:root[data-theme] :is(.channel-strip, .mixer-section.mobile-drawer-visible .channel-strip.mobile-channel-active, .channel-tile-wrap > .channel-tile, .mixer-output-faders, .mixer-output-collapse, .queue-track, .top-song-menu .library-list, .playlist-track-list, .playlist-options-row) {
+  background: var(--panel) !important;
+  color: var(--text);
+  border-color: var(--line) !important;
+}
+:root[data-theme] :is(.mixer-section .channel-strip.strip-muted, .mixer-section .channel-tile-wrap > .channel-tile.is-muted) {
+  background: var(--surface) !important;
+  opacity: 1;
+}
+:root[data-theme] :is(.mixer-section .channel-strip.strip-solo, .mixer-section .channel-tile-wrap > .channel-tile.is-selected, .mixer-section .channel-tile-wrap > .channel-tile.is-solo, .played-songs-list .library-song-selected, .top-song-menu .library-song-selected, .playlist-track.playlist-track-playing) {
+  background: var(--selected) !important;
+  color: var(--selected-text);
+  border-color: var(--accent) !important;
+}
+:root[data-theme] :is(.channel-tile-meter, .mixer-section .meter-track, .lyrics-progress, .dock-beat-indicator span) {
+  background: var(--line) !important;
+}
+:root[data-theme] :is(.channel-tile.is-selected .channel-tile-led, .channel-tile-meter-fill, .lyrics-progress > span, .dock-beat-indicator span.beat-active, .queue-count-banner) {
+  background: var(--accent-fill) !important;
+}
+:root[data-theme] .queue-count-banner { color: var(--on-accent); }
+:root[data-theme] :is(.channel-number, .channel-tile .channel-tile-top, .mixer-output-collapse summary b, .mixer-output-collapse.monitor summary b, .queue-modal-header h2 span, .lyrics-countdown, .lyrics-current .word-highlight) {
+  color: var(--accent) !important;
+}
+:root[data-theme] .workspace-panels .lyrics-lines-viewport .lyrics-current { color: var(--text) !important; }
+:root[data-theme] .workspace-panels .lyrics-lines-viewport .lyrics-upcoming { color: var(--muted) !important; }
+:root[data-theme] :is(.channel-strip .muted-state-label, .channel-tile.is-muted .channel-tile-state, .channel-sf-status.is-error, .audio-device-error) {
+  color: var(--danger) !important;
+}
+:root[data-theme] .channel-sf-status.is-ready { color: var(--success); }
+:root[data-theme] :is(.engine-preference-status .status-dot.on, .midi-led) {
+  background: var(--success);
+  box-shadow: none;
+}
+:root[data-theme] :is(
+  .kicker, .dock-song small, .dock-stepper, .system-dock-control, .meter-scale,
+  .mixer-output-collapse summary, .channel-tile-state, .channel-mode-row label,
+  .channel-sf-row label, .channel-strip .mobile-fader-row label, .channel-strip .mobile-volume-control label,
+  .fader-group label, .pan-ends, .reverb-send-note, .monitor-send-note, .instrument-name, .meter-note,
+  .library-empty, .queue-empty, .queue-modal-note, .queue-modal-header small, .queue-track-number,
+  .playlist-duration-total, .playlist-track-duration, .song-number,
+  .preferences-window .profile-menu-note, .preferences-window .engine-preference-status,
+  .preferences-window .midi-library-preferences small, .preferences-window .top-soundfont-menu small
+) { color: var(--muted) !important; }
+
+/* One control palette for touch and desktop controls, including mute and solo. */
+:root[data-theme] :is(
+  .btn, .dock-utility-btn, .preferences-close, .preferences-mobile-menu-toggle,
+  .mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger,
+  .mobile-drawer-visible .mobile-panel-close, .library-menu-close, .queue-close, .queue-drag-handle,
+  .queue-remove, .queue-clear, .queue-done, .song-state-btn, .lyrics-font-controls button, .playlist-tools-menu > summary,
+  .playback-dock .dock-transport button, .playback-dock .dock-stepper button, .metronome-toggle,
+  .mixer-section .monitor-mode-toggle, .mixer-section .quick-mute-toggle, .mixer-section .unmute-all-toggle,
+  .mixer-section .channel-tile-actions .tile-toggle, .mixer-section .channel-actions button
+) {
+  background: var(--control) !important;
+  border-color: var(--line) !important;
+  color: var(--text) !important;
+}
+:root[data-theme] :is(.btn, .preferences-close, .mixer-section button):hover:not(:disabled) {
+  filter: brightness(.94);
+}
+:root[data-color-scheme="dark"] :is(.btn, .preferences-close, .mixer-section button):hover:not(:disabled) {
+  filter: brightness(1.14);
+}
+:root[data-theme] :is(.btn-primary, .song-play-btn, .queue-done, .playback-dock .dock-transport .play-btn:not(:disabled)) {
+  background: var(--accent-fill) !important;
+  border-color: var(--accent-fill) !important;
+  color: var(--on-accent) !important;
+}
+:root[data-theme] :is(.btn-danger, .dock-panic-button, .queue-remove, .quick-mute-toggle, .mixer-section .channel-tile-actions .tile-mute.is-active, .mixer-section .channel-actions .active-mute) {
+  background: var(--danger-panel) !important;
+  border-color: var(--danger) !important;
+  color: var(--danger) !important;
+}
+:root[data-theme] :is(.unmute-all-toggle, .monitor-mode-toggle.is-active, .metronome-toggle.is-active) {
+  background: var(--success-panel) !important;
+  border-color: var(--success) !important;
+  color: var(--success) !important;
+}
+:root[data-theme] :is(.mixer-section .channel-tile-actions .tile-solo.is-active, .mixer-section .channel-actions .active-solo, .mobile-primary-nav .song-library-trigger[aria-expanded="true"]) {
+  background: var(--selected) !important;
+  border-color: var(--accent) !important;
+  color: var(--selected-text) !important;
+}
+:root[data-theme] :is(select, select option, textarea, input:not([type="range"], [type="checkbox"], [type="radio"], [type="file"]), .mixer-section .channel-strip select option) {
+  background: var(--control) !important;
+  color: var(--text) !important;
+  border-color: var(--line) !important;
+}
+:root[data-theme] :is(input, textarea)::placeholder { color: var(--muted); }
+:root[data-theme] :is(input[type="range"], input[type="checkbox"], input[type="radio"]) { accent-color: var(--accent-fill) !important; }
+:root[data-theme] :is(button, summary, select, input, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+:root[data-theme] :is(.top-playback-dock, .playback-dock, .status-console) {
+  background: var(--surface) !important;
+  color: var(--text) !important;
+  border-color: var(--line) !important;
+  box-shadow: none;
+}
+:root[data-theme] .mobile-primary-nav {
+  background: transparent !important;
+  box-shadow: none !important;
+  z-index: 1510 !important;
+}
+:root[data-theme] .mobile-primary-nav > button,
+:root[data-theme] .mobile-primary-nav .song-library-trigger {
+  border-width: 1px !important;
+  border-style: solid !important;
+  border-radius: 10px !important;
+  box-shadow: none !important;
+}
+@media (max-width: 900px) {
+  :root[data-theme] .top-playback-dock { backdrop-filter: none; }
+  :root[data-theme] .mobile-primary-nav { overflow: visible !important; }
+}
+@media (hover: hover) {
+  :root[data-theme] :is(.mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger:not([aria-expanded="true"])):hover {
+    background: var(--hover) !important;
+  }
+}
+:root[data-theme] .top-playback-dock.status-playing {
+  background: var(--success-panel) !important;
+  border-bottom-color: var(--success) !important;
+}
+:root[data-theme] .top-playback-dock.status-stopped {
+  background: var(--danger-panel) !important;
+  border-bottom-color: var(--danger) !important;
+}
+:root[data-theme="amoled"] .top-playback-dock { background: var(--surface) !important; }
+:root[data-theme] :is(.top-dock-state, .confirm-dialog h2, .queue-track-title) { color: var(--text); }
+:root[data-theme] .confirm-dialog p { color: var(--muted); }
+:root[data-theme] .confirm-dialog-kicker { color: var(--accent); }
+
+:root[data-theme] :is(.dock-stepper strong, .system-dock-control b, .mobile-control-slider b, .dock-chord-display strong, .system-message-text) {
+  color: var(--accent);
+}
+:root[data-theme] :is(.queue-modal-footer, .queue-track, .library-song, .playlist-track) {
+  border-color: var(--line);
+}
+:root[data-theme] :is(.top-song-menu .library-song:hover, .top-song-menu .library-song:focus-within) .song-title {
+  color: var(--text);
+}
+:root[data-theme] :is(.top-song-menu .library-song:hover, .playlist-track:hover, .playlist-tools-popover button:hover:not(:disabled)) {
+  background: var(--hover);
+  color: var(--text);
+}
+:root[data-theme] .playlist-tools-popover button.danger-action {
+  color: var(--danger);
+}
+:root[data-theme] .playlist-tools-popover button.danger-action:hover:not(:disabled) {
+  background: var(--danger-panel);
+  color: var(--danger);
+}
+:root[data-theme] :is(.song-library-state, .song-library-state.is-loaded) {
+  background: var(--control);
+  color: var(--muted);
+  border-color: var(--line);
+}
+:root[data-theme] .song-library-state.is-playing {
+  background: var(--success-panel);
+  color: var(--success);
+  border-color: var(--success);
+}
+:root[data-theme] .preferences-window .preferences-info-note {
+  border-left-color: var(--accent);
+}
+:root[data-theme] .preferences-window .profile-switch-btn:hover:not(:disabled) {
+  text-decoration: underline;
+}
+:root[data-theme] .preferences-window .soundfont-add .btn-primary:disabled {
+  background: var(--panel) !important;
+  border-color: var(--line) !important;
+  color: var(--muted) !important;
+  opacity: .75;
+}
+
+.focus-view-toggle { display: none; }
+@media (max-width: 900px), (orientation: landscape) {
+  .top-playback-dock .desktop-theme-toggle { display: none !important; }
+  .top-playback-dock .dock-song {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .top-playback-dock .dock-song-copy { flex: 1 1 auto; min-width: 0; }
+  .top-playback-dock .focus-view-toggle {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    min-height: 36px;
+    white-space: nowrap;
+  }
+}
+
+.app-shell.is-focus-view { padding: 0 !important; }
+.app-shell.is-focus-view > :not(.top-playback-dock, .workspace-panels),
+.app-shell.is-focus-view .top-playback-dock > :not(.dock-song),
+.app-shell.is-focus-view .dock-song > :not(.focus-view-toggle),
+.app-shell.is-focus-view .workspace-panels > :not(.lyrics-workspace),
+.app-shell.is-focus-view .lyrics-workspace :is(.lyrics-head, .lyrics-font-controls, .lyrics-countdown, .lyrics-progress) {
+  display: none !important;
+}
+.app-shell.is-focus-view .top-playback-dock {
+  position: fixed !important;
+  inset: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) auto auto !important;
+  z-index: 1510 !important;
+  display: block !important;
+  height: auto !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+.app-shell.is-focus-view .focus-view-toggle { display: inline-flex; align-items: center; min-height: 36px; }
+.app-shell.is-focus-view .workspace-panels {
+  position: fixed;
+  inset: 0;
+  display: flex !important;
+  width: var(--app-vw) !important;
+  height: var(--app-dvh) !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  margin: 0 !important;
+}
+.app-shell.is-focus-view .lyrics-workspace,
+.app-shell.is-focus-view .lyrics-workspace > .collapse-body,
+.app-shell.is-focus-view .lyrics-workspace .lyrics-screen {
+  position: static !important;
+  display: flex !important;
+  flex: 1 1 0 !important;
+  flex-direction: column;
+  width: 100% !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  transform: none !important;
+  box-shadow: none;
+}
+.app-shell.is-focus-view .lyrics-workspace .lyrics-screen {
+  align-items: center;
+  justify-content: center !important;
+  padding-block: max(50px, env(safe-area-inset-top), env(safe-area-inset-bottom)) !important;
+}
+.app-shell.is-focus-view .lyrics-workspace .lyrics-lines-viewport {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: min(1100px, var(--app-vw)) !important;
+  max-height: 100% !important;
+}
+
+.app-icon {
+  display: inline-block;
+  width: 1rem;
+  height: 1rem;
+  flex: 0 0 auto;
+  vertical-align: middle;
+  pointer-events: none;
+}
+button[data-icon-only] {
+  padding: 0 !important;
+  line-height: 1;
+  text-align: center;
+  align-items: center;
+  justify-content: center;
+}
+.focus-view-toggle { width: 36px; }
+.dock-utility-btn, .mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger {
+  gap: 5px;
+}
+.focus-view-toggle > .app-icon,
+.song-library-trigger > .app-icon,
+.song-add-btn > .app-icon,
+.mixer-meta button > .app-icon {
+  width: .875rem;
+  height: .875rem;
+}
+.song-library-label { text-transform: uppercase; }
+@media (orientation: portrait) and (max-width: 520px) {
+  .mobile-primary-nav .song-library-trigger { flex-direction: column; gap: 2px; }
+}
+
+/* Android surfaces share one border treatment across player, drawers and dialogs. */
+:root[data-theme] .android-app {
+  --mobile-panel-radius: 16px;
+  --mobile-control-radius: 10px;
+  --mobile-edge: color-mix(in srgb, var(--line) 65%, var(--surface));
+  --mobile-divider: color-mix(in srgb, var(--line) 40%, var(--surface));
+}
+
+:root[data-theme] .android-app :is(
+  .lyrics-screen, .preferences-window, .queue-modal, .confirm-dialog, .top-song-menu
+) {
+  border: 1px solid var(--mobile-edge);
+  border-radius: var(--mobile-panel-radius);
+}
+
+:root[data-theme] .android-app :is(
+  .top-playback-dock, .mobile-primary-nav, .player-transport,
+  .preferences-header, .preferences-footer, .mixer-section-toolbar
+) {
+  border-color: var(--mobile-divider) !important;
+}
+
+:root[data-theme] .android-app :is(
+  .preferences-setting-card, .player-control-group, .channel-tile,
+  .mobile-mixer-editor .channel-strip
+) {
+  border-color: var(--mobile-edge);
+  border-radius: 12px;
+}
+
+:root[data-theme] .android-app :is(
+  .mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger
+) {
+  background: var(--control) !important;
+  border-color: var(--mobile-edge) !important;
+  border-radius: var(--mobile-control-radius) !important;
+  color: var(--text) !important;
+}
+
+:root[data-theme] .android-app :is(
+  .mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger
+):is([aria-pressed="true"], [aria-expanded="true"]) {
+  background: var(--selected) !important;
+  border-color: var(--accent) !important;
+  color: var(--selected-text) !important;
+}
+
+:root[data-theme] .android-app :is(
+  .dock-utility-btn, .dock-transport button, .mobile-panel-close, .lyrics-font-controls button
+) {
+  border-radius: var(--mobile-control-radius);
+}
+
+:root[data-theme] .android-app .player-control-groups {
+  gap: 12px;
+}
+
+@media (orientation: portrait) {
+  :root[data-theme] .android-app .preferences-setting-card {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  :root[data-theme] .android-app .playlist-track {
+    padding-block: 8px;
+  }
+}
+
+/* Use surface color and row dividers in the Android Song Library. */
+:root[data-theme] .android-app .top-song-menu {
+  border: 0 !important;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+:root[data-theme] .android-app .top-song-menu .library-list {
+  border: 0;
+  background: transparent !important;
+}
+
+:root[data-theme] .android-app .top-song-menu :is(.library-search, .library-menu-close, .library-list) {
+  border-radius: var(--mobile-control-radius) !important;
+}
+
+:root[data-theme] .android-app .top-song-menu :is(.library-search, .library-menu-close),
+:root[data-theme] .android-app .mobile-primary-nav:has(.top-song-library.is-open) > button,
+:root[data-theme] .android-app .mobile-primary-nav .top-song-library.is-open .song-library-trigger {
+  border-color: transparent !important;
+  box-shadow: none;
+}
+
+:root[data-theme] .android-app .top-song-menu .library-song {
+  border-width: 0 0 1px;
+  border-radius: 0;
+  border-bottom-color: var(--mobile-divider);
+}
+
+:root[data-theme] .android-app .top-song-menu .library-song:last-child {
+  border-bottom-width: 0;
+}
+
+/* Fixed Android panels use solid surfaces so motion can stay on the compositor. */
+.android-app :is(.top-playback-dock, .playback-dock, .preferences-overlay, .confirm-overlay),
+.android-app .played-songs-dialog::backdrop {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.preferences-window .midi-bridge-download-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+
+@media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
+  .android-app .mobile-primary-nav .top-song-menu.is-closed {
+    transform: translate3d(0, 12px, 0) !important;
+    transition: opacity 140ms ease, transform 180ms ease-in, visibility 0s linear 180ms !important;
+  }
+
+  .android-app .mobile-primary-nav .top-song-menu.is-open {
+    transform: translate3d(0, 0, 0) !important;
+    transition: opacity 140ms ease, transform 180ms cubic-bezier(.2,.8,.2,1), visibility 0s !important;
+  }
+}
+
+.preferences-window .preferences-setting-card.midi-bridge-downloads {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.midi-bridge-download-row + .midi-bridge-download-row {
+  border-top: 1px solid color-mix(in srgb, var(--line) 45%, var(--panel));
+  padding-top: 12px;
+}
+
+.midi-bridge-platform {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.midi-bridge-platform > .app-icon {
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+}
+
+.midi-bridge-platform > span {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.midi-bridge-download-controls {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.preferences-window .midi-bridge-download-controls .btn {
+  flex: none;
+  margin: 0;
+  white-space: nowrap;
+}
+

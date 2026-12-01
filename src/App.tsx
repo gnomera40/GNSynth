@@ -1,0 +1,3678 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type CSSProperties, type ComponentPropsWithoutRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { ask, open, save } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
+import Icon from "./Icon";
+const logo = new URL("../logo.png", import.meta.url).href;
+const fullscreenPreferenceKey = "pixel-synth-fullscreen";
+
+function useTitleOverflow<ElementType extends HTMLElement>(title: string, mediaQuery?: string) {
+  const containerRef = useRef<ElementType>(null);
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [overflows, setOverflows] = useState(false);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    const text = textRef.current;
+    if (!container || !text) return;
+    const media = mediaQuery ? window.matchMedia(mediaQuery) : null;
+    const measure = () => {
+      const available = container.getBoundingClientRect().width;
+      setOverflows((media?.matches ?? true) && available > 0 && text.getBoundingClientRect().width > available + .5);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    observer.observe(text);
+    media?.addEventListener("change", measure);
+    measure();
+    return () => {
+      observer.disconnect();
+      media?.removeEventListener("change", measure);
+    };
+  }, [title, mediaQuery]);
+  return { containerRef, textRef, overflows };
+}
+
+const PlaylistSongTitle = memo(function PlaylistSongTitle({ title, expanded }: { title: string; expanded: boolean }) {
+  const { containerRef, textRef, overflows } = useTitleOverflow<HTMLButtonElement>(title, "(max-width: 700px)");
+  return <button ref={containerRef} type="button" className="playlist-track-title" title={title} aria-expanded={expanded}>
+    <span className={`playlist-track-marquee${overflows ? " is-long" : ""}`}>
+      <span><span ref={textRef}>{title}</span></span>
+      {overflows && <span aria-hidden="true">{title}</span>}
+    </span>
+  </button>;
+});
+
+const NowPlayingTitle = memo(function NowPlayingTitle({ title }: { title: string }) {
+  const { containerRef, textRef, overflows } = useTitleOverflow<HTMLElement>(title);
+  return <strong ref={containerRef} title={title}>
+    <span className={`dock-title-track${overflows ? " is-long" : ""}`}>
+      <span><span ref={textRef}>{title}</span></span>
+      {overflows && <span className="dock-title-copy" aria-hidden="true">{title}</span>}
+    </span>
+  </strong>;
+});
+
+type GuardedRangeProps = Omit<ComponentPropsWithoutRef<"input">, "type" | "value" | "onChange"> & {
+  value: number;
+  onValueChange: (value: number) => void;
+};
+
+function GuardedRange({ value, onValueChange, className, ...props }: GuardedRangeProps) {
+  const gesture = useRef<{ id: number; start: number; across: number; initial: number; vertical: boolean; value: number | null } | null>(null);
+  const [preview, setPreview] = useState<number | null>(null);
+
+  function begin(event: ReactPointerEvent<HTMLInputElement>) {
+    event.preventDefault();
+    if (!event.isPrimary || event.button !== 0 || gesture.current) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const vertical = bounds.height > bounds.width;
+    const length = vertical ? bounds.height : bounds.width;
+    const offset = vertical ? bounds.bottom - event.clientY : event.clientX - bounds.left;
+    const min = Number(props.min ?? 0);
+    const max = Number(props.max ?? 100);
+    const thumbRadius = 9;
+    const thumbPosition = thumbRadius + ((value - min) / Math.max(1, max - min)) * Math.max(0, length - 2 * thumbRadius);
+    if (Math.abs(offset - thumbPosition) > thumbRadius) return;
+    gesture.current = {
+      id: event.pointerId,
+      start: vertical ? -event.clientY : event.clientX,
+      across: vertical ? event.clientX : event.clientY,
+      initial: value,
+      vertical,
+      value: null,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function move(event: ReactPointerEvent<HTMLInputElement>) {
+    const drag = gesture.current;
+    if (!drag || drag.id !== event.pointerId) return;
+    const delta = (drag.vertical ? -event.clientY : event.clientX) - drag.start;
+    const crossDelta = (drag.vertical ? event.clientX : event.clientY) - drag.across;
+    if (drag.value === null && (Math.abs(delta) < 8 || Math.abs(delta) <= Math.abs(crossDelta))) return;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const length = drag.vertical ? bounds.height : bounds.width;
+    const min = Number(props.min ?? 0);
+    const max = Number(props.max ?? 100);
+    const step = Number(props.step ?? 1);
+    const offset = drag.initial - min + (delta / Math.max(1, length)) * (max - min);
+    drag.value = Math.min(max, Math.max(min, Number((min + Math.round(offset / step) * step).toFixed(6))));
+    setPreview(drag.value);
+  }
+
+  function finish(event: ReactPointerEvent<HTMLInputElement>) {
+    const drag = gesture.current;
+    if (!drag || drag.id !== event.pointerId) return;
+    gesture.current = null;
+    setPreview(null);
+    if (event.type === "pointerup" && drag.value !== null && drag.value !== drag.initial) {
+      onValueChange(drag.value);
+    }
+  }
+
+  return <input
+    {...props}
+    type="range"
+    className={className ? `guarded-range ${className}` : "guarded-range"}
+    value={preview ?? value}
+    style={preview === null ? props.style : {
+      ...props.style,
+      "--range-progress": `${(preview - Number(props.min ?? 0)) / Math.max(1, Number(props.max ?? 100) - Number(props.min ?? 0)) * 100}%`,
+    } as CSSProperties}
+    onChange={event => { event.currentTarget.valueAsNumber = preview ?? value; }}
+    onPointerDown={begin}
+    onPointerMove={move}
+    onPointerUp={finish}
+    onPointerCancel={finish}
+    onLostPointerCapture={finish}
+  />;
+}
+
+const KEY_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
+
+function transposedNote(tonic: number, transpose: number) {
+  return KEY_NAMES[((tonic + transpose) % 12 + 12) % 12];
+}
+
+type AndroidPickerResult = { id: string; path: string | null; error: string | null };
+type AndroidPickerMethod = "pickMidiFolder" | "pickMidiZip" | "pickSoundFont";
+type AndroidRequestMethod = AndroidPickerMethod | "requestLocalNetworkAccess" | "prepareStarterLibrary" | "getSharedMidiFolder" | "requestMidiStorage" | "pickSharedMidiFiles";
+type AndroidVirtualMidiBridge = {
+};
+type AndroidDisplayBridge = {
+  getStatusBarHidden: () => boolean;
+  setStatusBarHidden: (hidden: boolean) => void;
+  refreshStatusBarOverlap: () => void;
+};
+type StartupResult = "ok" | "failed" | "not_run";
+type AlphaStartupReport = {
+  library: StartupResult;
+  audio: StartupResult;
+  startupMs: number;
+  libraryMs: number | null;
+  audioMs: number | null;
+  libraryError: "permission_denied" | "storage_full" | "archive_missing" | "archive_invalid" | "other" | null;
+};
+type AndroidAlphaDiagnosticsBridge = {
+  isAlphaDiagnosticsAvailable?: () => boolean;
+  isAlphaDiagnosticsEnabled?: () => boolean;
+  isAlphaDiagnosticsNoticePending?: () => boolean;
+  setAlphaDiagnosticsEnabled?: (enabled: boolean) => boolean;
+  reportAlphaStartup?: (report: string) => void;
+};
+
+declare global {
+  interface Window {
+    GNSynthAndroid?: Record<AndroidRequestMethod, (callbackId: string) => void> & AndroidVirtualMidiBridge & AndroidDisplayBridge & AndroidAlphaDiagnosticsBridge;
+    __gnsynthAndroidPickerResult?: (result: AndroidPickerResult) => void;
+    __gnsynthHandleAndroidBack?: () => boolean;
+  }
+}
+
+const androidPickerPending = new Map<string, {
+  resolve: (path: string | null) => void;
+  reject: (error: Error) => void;
+}>();
+let androidPickerSequence = 0;
+
+if (typeof window !== "undefined") {
+  window.__gnsynthAndroidPickerResult = (result) => {
+    const pending = androidPickerPending.get(result.id);
+    if (!pending) return;
+    androidPickerPending.delete(result.id);
+    if (result.error) pending.reject(new Error(result.error));
+    else pending.resolve(result.path);
+  };
+}
+
+function requestAndroidPicker(method: AndroidRequestMethod): Promise<string | null> {
+  const bridge = typeof window !== "undefined" ? window.GNSynthAndroid : undefined;
+  if (!bridge) return Promise.reject(new Error("The native Android picker bridge is not available."));
+  const callbackId = `gnsynth-picker-${Date.now()}-${++androidPickerSequence}`;
+  return new Promise((resolve, reject) => {
+    androidPickerPending.set(callbackId, { resolve, reject });
+    try {
+      bridge[method](callbackId);
+    } catch (error) {
+      androidPickerPending.delete(callbackId);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
+
+type EngineInfo = { initialized: boolean; soundfont_id: number | null; midi_loaded: boolean };
+type AudioOutputDevice = { id: string; name: string; isDefault: boolean; channels: number | null; sampleRate: number | null };
+type MidiOutputDevice = { id: string; name: string };
+type OutputDelaySettings = { mainOutputDelayMs: number; monitorOutputDelayMs: number };
+type ForceMidiOut = { enabled: boolean; bassOutput: string; percussionOutput: string };
+
+function MidiOutIndicator({ channel }: { channel: number }) {
+  return <span className="midi-out-indicator" data-midi-out-channel={channel} title="External MIDI output" hidden>
+    <i aria-hidden="true" /> MIDI OUT
+  </span>;
+}
+
+type MixerChannel = { channel: number; volume: number; pan: number; reverbDepth: number; monitorSend: number; externalMidiOutput: string | null; muted: boolean; solo: boolean };
+type SongEntry = { title: string; path: string; number: string | null };
+type IndexedLibrary = { directory: string; songs: SongEntry[] };
+const alphaDiagnosticsDetails = "GNSynth sends a compatibility report to PostHog with your phone model, Android and app versions, processor, approximate RAM and free storage, and startup timings and results.";
+
+function midiIndexErrorCode(error: unknown): AlphaStartupReport["libraryError"] {
+  const message = String(error).toLowerCase();
+  if (/permission denied|access is denied|eacces/.test(message)) return "permission_denied";
+  if (/no space left|disk full|enospc/.test(message)) return "storage_full";
+  if (/file not found|no such file/.test(message)) return "archive_missing";
+  if (/not a valid or supported zip|could not read zip|no .mid or .midi/.test(message)) return "archive_invalid";
+  return "other";
+}
+
+function AlphaDiagnosticsNotice({ onChoose }: { onChoose: (enabled: boolean) => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  return <dialog ref={dialog} className="preferences-qr-dialog alpha-diagnostics-notice" aria-labelledby="alpha-diagnostics-title"
+    onCancel={event => { event.preventDefault(); onChoose(false); }}>
+    <section className="preferences-qr-content">
+      <h2 id="alpha-diagnostics-title">Alpha diagnostics are on</h2>
+      <p>{alphaDiagnosticsDetails} You can change this in Preferences → General.</p>
+      <div>
+        <button type="button" className="btn" onClick={() => onChoose(false)}>Turn off</button>
+        <button type="button" className="btn btn-primary" onClick={() => onChoose(true)}>Continue</button>
+      </div>
+    </section>
+  </dialog>;
+}
+type PreferencesQr = { url: string; svg: string; title: string };
+
+function PreferencesQrDialog({ qr, onClose }: { qr: PreferencesQr; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => { dialog.current?.showModal(); }, []);
+
+  return <dialog ref={dialog} className="preferences-qr-dialog" aria-labelledby="preferences-qr-title"
+    onCancel={event => { event.preventDefault(); onClose(); }}
+    onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <section className="preferences-qr-content">
+      <header><h2 id="preferences-qr-title">{qr.title}</h2><button type="button" className="preferences-close" aria-label="Close QR code" onClick={onClose}><Icon name="x" /></button></header>
+      <img alt={`QR code for ${qr.title}`} src={`data:image/svg+xml,${encodeURIComponent(qr.svg)}`} />
+      <a href={qr.url} target="_blank" rel="noreferrer">{qr.url}</a>
+    </section>
+  </dialog>;
+}
+
+let starterLibraryStartup: Promise<void> | undefined;
+
+function initializeStarterLibrary(): Promise<void> {
+  return starterLibraryStartup ??= (async () => {
+    const archivePath = await requestAndroidPicker("prepareStarterLibrary");
+    if (archivePath) await invoke("index_starter_library", { archivePath });
+  })();
+}
+
+async function waitForBackend(): Promise<void> {
+  const deadline = Date.now() + 120_000;
+  do {
+    if (await invoke<boolean>("is_backend_ready")) return;
+    await new Promise<void>(resolve => window.setTimeout(resolve, 250));
+  } while (Date.now() < deadline);
+  throw new Error("The app backend did not finish initializing.");
+}
+type PlayedSong = SongEntry & { id: number; playedAt: string; playedSeconds: number };
+const playedSongDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const appThemes = {
+  dark: "Dark",
+  light: "Light",
+  amoled: "AMOLED",
+  "aosp-light": "AOSP Light",
+  "aosp-dark": "AOSP Dark",
+} as const;
+type AppTheme = keyof typeof appThemes;
+
+function isAppTheme(value: string | null): value is AppTheme {
+  return value !== null && Object.prototype.hasOwnProperty.call(appThemes, value);
+}
+type PlaylistEntry = { id: number; name: string; song_count: number };
+type SoundFontEntry = { id: number | null; path: string; priority: number };
+type ProfileEntry = { id: number; name: string; active: boolean };
+type DetectedMidiKey = { tick: number; tonic: number; mode: string; label: string };
+type MidiChordCue = { tick: number; root: number; suffix: string; bass: number; clear: boolean };
+type LiveLyrics = {
+  songTitle: string; lyricsAvailable: boolean; playing: boolean; currentTick: number;
+  totalTicks: number; currentSeconds: number; totalSeconds: number; nextLine: string; currentLine: string; currentWord: string;
+  currentLineNumber: number; totalLines: number; detectedTempo: number; currentBeat: number; beatsPerBar: number; beatElapsedSeconds: number; beatDurationSeconds: number;
+  currentWordIndex: number | null; nextHighlightSeconds: number | null; nextHighlightKind: string | null;
+  channelInstruments: string[];
+};
+
+const defaultChannels = (): MixerChannel[] => Array.from({ length: 16 }, (_, channel) => ({
+  channel, volume: 100, pan: 64, reverbDepth: 0, monitorSend: channel === 1 || channel === 9 ? 100 : 0, externalMidiOutput: null, muted: channel === 0, solo: false,
+}));
+const GM_PROGRAMS = ["ACOUSTIC GRAND PIANO", "BRIGHT ACOUSTIC PIANO", "ELECTRIC GRAND PIANO", "HONKY-TONK PIANO", "ELECTRIC PIANO 1", "ELECTRIC PIANO 2", "HARPSICHORD", "CLAVINET", "CELESTA", "GLOCKENSPIEL", "MUSIC BOX", "VIBRAPHONE", "MARIMBA", "XYLOPHONE", "TUBULAR BELLS", "DULCIMER", "DRAWBAR ORGAN", "PERCUSSIVE ORGAN", "ROCK ORGAN", "CHURCH ORGAN", "REED ORGAN", "ACCORDION", "HARMONICA", "TANGO ACCORDION", "ACOUSTIC GUITAR NYLON", "ACOUSTIC GUITAR STEEL", "ELECTRIC GUITAR JAZZ", "ELECTRIC GUITAR CLEAN", "ELECTRIC GUITAR MUTED", "OVERDRIVEN GUITAR", "DISTORTION GUITAR", "GUITAR HARMONICS", "ACOUSTIC BASS", "FINGERED BASS", "PICKED BASS", "FRETLESS BASS", "SLAP BASS 1", "SLAP BASS 2", "SYNTH BASS 1", "SYNTH BASS 2", "VIOLIN", "VIOLA", "CELLO", "CONTRABASS", "TREMOLO STRINGS", "PIZZICATO STRINGS", "ORCHESTRAL HARP", "TIMPANI", "STRING ENSEMBLE 1", "STRING ENSEMBLE 2", "SYNTH STRINGS 1", "SYNTH STRINGS 2", "CHOIR Aahs", "VOICE Oohs", "SYNTH VOICE", "ORCHESTRA HIT", "TRUMPET", "TROMBONE", "TUBA", "MUTED TRUMPET", "FRENCH HORN", "BRASS SECTION", "SYNTH BRASS 1", "SYNTH BRASS 2", "SOPRANO SAX", "ALTO SAX", "TENOR SAX", "BARITONE SAX", "OBOE", "ENGLISH HORN", "BASSOON", "CLARINET", "PICCOLO", "FLUTE", "RECORDER", "PAN FLUTE", "BLOWN BOTTLE", "SHAKUHACHI", "WHISTLE", "OCARINA", "SQUARE LEAD", "SAWTOOTH LEAD", "CALLIOPE LEAD", "CHIFF LEAD", "CHARANG LEAD", "VOICE LEAD", "FIFTHS LEAD", "BASS + LEAD", "NEW AGE PAD", "WARM PAD", "POLYSYNTH PAD", "CHOIR PAD", "BOWED PAD", "METALLIC PAD", "HALO PAD", "SWEEP PAD", "RAIN FX", "SOUNDTRACK FX", "CRYSTAL FX", "ATMOSPHERE FX", "BRIGHTNESS FX", "GOBLINS FX", "ECHOES FX", "SCI-FI FX", "SITAR", "BANJO", "SHAMISEN", "KOTO", "KALIMBA", "BAG PIPE", "FIDDLE", "SHANAI", "TINKLE BELL", "AGOGO", "STEEL DRUMS", "WOODBLOCK", "TAIKO DRUM", "MELODIC TOM", "SYNTH DRUM", "REVERSE CYMBAL", "GUITAR FRET NOISE", "BREATH NOISE", "SEASHORE", "BIRD TWEET", "TELEPHONE RING", "HELICOPTER", "APPLAUSE", "GUNSHOT"];
+
+const channelName = (n: number) => n === 9 ? "DRUMS" : `CH ${String(n + 1).padStart(2, "0")}`;
+const formatSongDuration = (seconds: number) => {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "—";
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}` : `${minutes}:${String(secs).padStart(2, "0")}`;
+};
+
+const displayDpiOptions = [84, 96, 108, 120];
+const appFonts = {
+  Inter: 'Inter, "Segoe UI", sans-serif',
+  System: 'system-ui, sans-serif',
+  Serif: 'Georgia, serif',
+  Monospace: '"Courier New", monospace',
+};
+const preferenceSections = {
+  general: "General", audio: "Audio Outputs", midi: "MIDI Outputs", library: "MIDI Library",
+  soundfonts: "SoundFont Library", profiles: "Profiles", security: "Web Security", backup: "Backup & Import",
+};
+
+type WifiMidiSettings = { id: string; name: string; address: string; enabled: boolean };
+const MIDI_TIMING_TRIM_MIN = -250;
+const MIDI_TIMING_TRIM_MAX = 500;
+const MIDI_TIMING_TRIM_BUTTON_STEP = 5;
+
+function WifiMidiQrScanner({ onScan, onCancel }: {
+  onScan: (address: string) => void;
+  onCancel: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [status, setStatus] = useState("Starting camera?");
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const video = videoRef.current;
+    if (!dialog || !video) return;
+    dialog.showModal();
+
+    let active = true;
+    let stream: MediaStream | undefined;
+    let timer: number | undefined;
+
+    function stopCamera() {
+      active = false;
+      window.clearTimeout(timer);
+      stream?.getTracks().forEach(track => track.stop());
+      if (video) video.srcObject = null;
+    }
+
+    async function startCamera(preview: HTMLVideoElement) {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("Camera access is unavailable in this window.");
+        }
+        const { default: decodeQr } = await import("jsqr");
+        if (!active) return;
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        });
+        if (!active) {
+          stopCamera();
+          return;
+        }
+        for (const track of stream.getVideoTracks()) {
+          track.addEventListener("ended", () => {
+            if (!active) return;
+            stopCamera();
+            setStatus("The camera disconnected. Close the scanner and try again.");
+          }, { once: true });
+        }
+        preview.srcObject = stream;
+        await preview.play();
+        if (!active) return;
+
+        const canvas = document.createElement("canvas");
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        if (!context) throw new Error("Could not read camera frames.");
+        const frameContext = context;
+        let rejectedPayload: string | undefined;
+        setStatus("Point the camera at the receiver's QR code.");
+
+        async function scanFrame() {
+          if (!active) return;
+          try {
+            if (preview.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && preview.videoWidth && preview.videoHeight) {
+              const scale = Math.min(1, 960 / Math.max(preview.videoWidth, preview.videoHeight));
+              const width = Math.max(1, Math.round(preview.videoWidth * scale));
+              const height = Math.max(1, Math.round(preview.videoHeight * scale));
+              if (canvas.width !== width) canvas.width = width;
+              if (canvas.height !== height) canvas.height = height;
+              frameContext.drawImage(preview, 0, 0, width, height);
+              const frame = frameContext.getImageData(0, 0, width, height);
+              const qr = decodeQr(frame.data, width, height);
+              if (qr && qr.data !== rejectedPayload) {
+                let address: string | undefined;
+                try {
+                  address = await invoke<string>("parse_wifi_midi_qr", { payload: qr.data });
+                } catch {
+                  rejectedPayload = qr.data;
+                  if (active) setStatus("This QR code needs a receiver IP address and UDP port. Keep scanning.");
+                }
+                if (!active) return;
+                if (address) {
+                  stopCamera();
+                  onScan(address);
+                  return;
+                }
+              }
+            }
+            timer = window.setTimeout(() => void scanFrame(), 150);
+          } catch {
+            if (!active) return;
+            stopCamera();
+            setStatus("Could not read camera frames. Close the scanner and try again.");
+          }
+        }
+
+        void scanFrame();
+      } catch (error) {
+        if (!active) return;
+        stopCamera();
+        setStatus(error instanceof DOMException && error.name === "NotAllowedError"
+          ? "Allow camera access, then open Scan QR again."
+          : error instanceof DOMException && error.name === "NotFoundError"
+            ? "No camera was found."
+            : error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    void startCamera(video);
+    return () => {
+      stopCamera();
+      dialog.close();
+    };
+  }, [onScan]);
+
+  return <dialog ref={dialogRef} className="midi-qr-dialog" aria-label="Scan Wi-Fi MIDI QR code"
+    onCancel={event => { event.preventDefault(); onCancel(); }}
+    onKeyDown={event => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onCancel();
+    }}>
+    <video ref={videoRef} autoPlay playsInline muted aria-label="Camera preview" />
+    <p role="status">{status}</p>
+    <button type="button" className="btn" autoFocus onClick={onCancel}>Cancel</button>
+  </dialog>;
+}
+
+function WifiMidiOutput({ saved, available, onSave, onToast }: {
+  saved: WifiMidiSettings;
+  available: boolean;
+  onSave: (settings: WifiMidiSettings) => Promise<void>;
+  onToast: (text: string) => void;
+}) {
+  const [name, setName] = useState(saved.name);
+  const [address, setAddress] = useState(saved.address);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const [addressHighlighted, setAddressHighlighted] = useState(false);
+  const highlightTimer = useRef<number>(undefined);
+  useEffect(() => () => window.clearTimeout(highlightTimer.current), []);
+
+  const applyScannedAddress = useCallback((address: string) => {
+    setAddress(address);
+    setMessage("");
+    setScanning(false);
+    setAddressHighlighted(true);
+    window.clearTimeout(highlightTimer.current);
+    highlightTimer.current = window.setTimeout(() => setAddressHighlighted(false), 1000);
+    onToast("Receiver address scanned. Save to apply it.");
+  }, [onToast]);
+
+  async function saveOutput(enabled: boolean, useSaved = false) {
+    setBusy(true);
+    setMessage("");
+    try {
+      if (enabled && window.GNSynthAndroid) await requestAndroidPicker("requestLocalNetworkAccess");
+      const settings = await invoke<WifiMidiSettings>("set_wifi_midi_settings", {
+        id: saved.id,
+        name: useSaved ? saved.name : name,
+        address: useSaved ? saved.address : address,
+        enabled,
+      });
+      if (!useSaved) {
+        setName(settings.name);
+        setAddress(settings.address);
+      }
+      await onSave(settings);
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testOutput() {
+    setBusy(true);
+    setMessage("");
+    try {
+      if (window.GNSynthAndroid) await requestAndroidPicker("requestLocalNetworkAccess");
+      setMessage(await invoke<string>("send_wifi_midi_test", { id: saved.id }));
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const changed = name.trim() !== saved.name || address.trim() !== saved.address;
+  const titleId = saved.id + "-title";
+
+  return <details className="preferences-setting-card midi-output-card">
+    <summary className="wifi-midi-output-summary">
+      <strong id={titleId}>{saved.name}</strong>
+      <span>{saved.enabled ? "On" : "Off"}</span>
+      <Icon name="chevron-down" />
+    </summary>
+    <div className="wifi-midi-output-fields">
+      <label className="midi-output-switch">
+        <input type="checkbox" role="switch" aria-labelledby={titleId} checked={saved.enabled}
+          disabled={busy || (!saved.enabled && (!name.trim() || !address.trim()))}
+          onChange={event => void saveOutput(event.currentTarget.checked, !event.currentTarget.checked)} />
+        <span aria-hidden="true">{saved.enabled ? "On" : "Off"}</span>
+      </label>
+      <label className="midi-output-address">
+        <span>Output name</span>
+        <input value={name} maxLength={48} disabled={busy} onChange={event => setName(event.currentTarget.value)} />
+      </label>
+      <label className="midi-output-address">
+        <span>Receiver IP address and UDP port</span>
+        <input value={address} placeholder="192.168.1.50:5004" autoCapitalize="none" autoCorrect="off"
+          className={addressHighlighted ? "wifi-midi-address-highlighted" : undefined}
+          spellCheck={false} disabled={busy} onChange={event => setAddress(event.currentTarget.value)} />
+      </label>
+      <div className="midi-output-actions">
+        <button type="button" className="btn btn-primary"
+          disabled={busy || !changed || !name.trim() || (saved.enabled && !address.trim())}
+          onClick={() => void saveOutput(saved.enabled)}>Save</button>
+        <button type="button" className="btn" disabled={busy} onClick={() => setScanning(true)}>
+          <Icon name="qr-code" /> Scan QR
+        </button>
+        <button type="button" className="btn" disabled={busy || !saved.enabled || !available} onClick={() => void testOutput()}>
+          <Icon name="music" /> Send test note
+        </button>
+      </div>
+      {message && <p role="status">{message}</p>}
+      {scanning && <WifiMidiQrScanner onScan={applyScannedAddress} onCancel={() => setScanning(false)} />}
+    </div>
+  </details>;
+}
+
+export default function App() {
+  const [soundfont, setSoundfont] = useState("");
+  const [theme, setTheme] = useState<AppTheme>(() => {
+    const saved = localStorage.getItem("pixel-synth-theme");
+    return isAppTheme(saved) ? saved : "dark";
+  });
+  const isLightTheme = theme === "light" || theme === "aosp-light";
+  const alternateTheme = theme.startsWith("aosp-") ? (isLightTheme ? "aosp-dark" : "aosp-light") : (isLightTheme ? "dark" : "light");
+  const [focusView, setFocusView] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [androidStatusBarHidden, setAndroidStatusBarHidden] = useState(() => window.GNSynthAndroid?.getStatusBarHidden?.() ?? false);
+  const [displayDpi, setDisplayDpi] = useState(() => {
+    const saved = Number(localStorage.getItem("pixel-synth-display-dpi"));
+    return displayDpiOptions.includes(saved) ? saved : 96;
+  });
+  const [appFont, setAppFont] = useState<keyof typeof appFonts>(() => {
+    const saved = localStorage.getItem("pixel-synth-app-font");
+    return (Object.keys(appFonts).find(font => font === saved) ?? "Inter") as keyof typeof appFonts;
+  });
+  const [toastEnabled, setToastEnabled] = useState(() => localStorage.getItem("pixel-synth-toast-enabled") === "true");
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const alphaDiagnosticsAvailable = window.GNSynthAndroid?.isAlphaDiagnosticsAvailable?.() ?? false;
+  const [alphaDiagnosticsEnabled, setAlphaDiagnosticsEnabled] = useState(
+    () => window.GNSynthAndroid?.isAlphaDiagnosticsEnabled?.() ?? false,
+  );
+  const [alphaDiagnosticsNoticePending, setAlphaDiagnosticsNoticePending] = useState(
+    () => window.GNSynthAndroid?.isAlphaDiagnosticsNoticePending?.() ?? false,
+  );
+  function chooseAlphaDiagnostics(enabled: boolean) {
+    setAlphaDiagnosticsEnabled(window.GNSynthAndroid?.setAlphaDiagnosticsEnabled?.(enabled) ?? false);
+    setAlphaDiagnosticsNoticePending(false);
+  }
+  const [alphaStartupReport, setAlphaStartupReport] = useState<AlphaStartupReport | null>(null);
+  const [preferencesMounted, setPreferencesMounted] = useState(false);
+  const [preferencesMenuOpen, setPreferencesMenuOpen] = useState(false);
+  const [preferencesTab, setPreferencesTab] = useState<keyof typeof preferenceSections>("general");
+  const [playedSongsOpen, setPlayedSongsOpen] = useState(false);
+  const playedSongsDialogRef = useRef<HTMLDialogElement>(null);
+  const [playedSongs, setPlayedSongs] = useState<PlayedSong[] | null>(null);
+  const [playedSongsError, setPlayedSongsError] = useState("");
+  const [selectedPlayedSong, setSelectedPlayedSong] = useState<number | null>(null);
+  const [audioDevices, setAudioDevices] = useState<AudioOutputDevice[]>([]);
+  const [midiOutputDevices, setMidiOutputDevices] = useState<MidiOutputDevice[]>([]);
+  const [midiOutputLevel, setMidiOutputLevel] = useState<boolean | null>(null);
+  const [midiOutputLevelBusy, setMidiOutputLevelBusy] = useState(false);
+  const [midiOutputLevelError, setMidiOutputLevelError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    invoke<boolean>("get_midi_output_level").then(enabled => {
+      if (active) setMidiOutputLevel(enabled);
+    }).catch(error => {
+      if (active) setMidiOutputLevelError(String(error));
+    });
+    return () => { active = false; };
+  }, []);
+
+  async function updateMidiOutputLevel(enabled: boolean) {
+    setMidiOutputLevelBusy(true);
+    setMidiOutputLevelError("");
+    try {
+      await invoke("set_midi_output_level", { enabled });
+      setMidiOutputLevel(enabled);
+    } catch (error) {
+      setMidiOutputLevelError(String(error));
+    } finally {
+      setMidiOutputLevelBusy(false);
+    }
+  }
+
+  const [forceMidiOut, setForceMidiOut] = useState<ForceMidiOut | null>(null);
+  const [forceMidiOutBusy, setForceMidiOutBusy] = useState(false);
+  const [forceMidiOutError, setForceMidiOutError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    invoke<ForceMidiOut>("get_force_midi_out").then(settings => {
+      if (active) setForceMidiOut(settings);
+    }).catch(error => {
+      if (active) setForceMidiOutError(String(error));
+    });
+    return () => { active = false; };
+  }, []);
+
+  async function promptDisableForceMidiOut() {
+    try {
+      const confirmed = await ask("Unlock MIDI output selection for all detected bass and percussion channels?", {
+        title: "Force MIDI Out",
+        okLabel: "Disable MIDI Force Out",
+        cancelLabel: "Cancel",
+      });
+      if (confirmed) await updateForceMidiOut({ enabled: false });
+    } catch (error) {
+      setMessage(`Could not open the Force MIDI Out prompt. ${String(error)}`);
+    }
+  }
+
+  async function updateForceMidiOut(patch: Partial<ForceMidiOut>) {
+    if (!forceMidiOut || forceMidiOutBusy) return;
+    const settings = { ...forceMidiOut, ...patch };
+    setForceMidiOutBusy(true);
+    setForceMidiOutError("");
+    try {
+      await invoke("set_force_midi_out", { settings });
+      setForceMidiOut(settings);
+    } catch (error) {
+      setForceMidiOutError(String(error));
+      setMessage(`Could not change Force MIDI Out. ${String(error)}`);
+    } finally {
+      setForceMidiOutBusy(false);
+    }
+  }
+
+  const [midiOutputLoading, setMidiOutputLoading] = useState(false);
+  const [virtualMidiEnabled, setVirtualMidiEnabled] = useState<boolean | null>(null);
+  const [virtualMidiBusy, setVirtualMidiBusy] = useState(false);
+  const [virtualMidiMessage, setVirtualMidiMessage] = useState("");
+  const [wifiMidiOutputs, setWifiMidiOutputs] = useState<WifiMidiSettings[]>([]);
+  const [wifiMidiError, setWifiMidiError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void invoke<WifiMidiSettings[]>("get_wifi_midi_settings")
+      .then(outputs => { if (active) setWifiMidiOutputs(outputs); })
+      .catch(error => { if (active) setWifiMidiError(String(error)); });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!window.GNSynthAndroid) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void invoke<MidiOutputDevice[]>("list_midi_output_devices").then(devices => {
+        if (!active) return;
+        setMidiOutputDevices(previous => previous.length === devices.length &&
+          previous.every((device, index) => device.id === devices[index].id && device.name === devices[index].name)
+          ? previous : devices);
+      }).catch(() => {});
+    }, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+  const [mainDeviceId, setMainDeviceId] = useState(() => localStorage.getItem("pixel-synth-main-output") ?? "");
+  const [monitorDeviceId, setMonitorDeviceId] = useState(() => localStorage.getItem("pixel-synth-monitor-output") ?? "");
+  const [audioDeviceError, setAudioDeviceError] = useState("");
+  const [audioDeviceApplying, setAudioDeviceApplying] = useState(false);
+  const [mainOutputDelayMs, setMainOutputDelayMs] = useState(0);
+  const [monitorOutputDelayMs, setMonitorOutputDelayMs] = useState(0);
+  const [midiTimingTrimMs, setMidiTimingTrimMs] = useState(0);
+  const [midiAudioLatencyMs, setMidiAudioLatencyMs] = useState(0);
+  const [midiTimingReady, setMidiTimingReady] = useState(false);
+  useEffect(() => {
+    if (!preferencesOpen || preferencesTab !== "midi") return;
+    let active = true;
+    let first = true;
+    const refreshTiming = async () => {
+      try {
+        const timing = await invoke<{ trimMs: number; audioLatencyMs: number }>("get_midi_output_timing");
+        if (!active) return;
+        if (first) {
+          setMidiTimingTrimMs(timing.trimMs);
+          setMidiTimingReady(true);
+          first = false;
+        }
+        setMidiAudioLatencyMs(timing.audioLatencyMs);
+      } catch { /* Timing may be unavailable while the engine is being reset. */ }
+    };
+    void refreshTiming();
+    const timer = window.setInterval(refreshTiming, 1000);
+    return () => { active = false; window.clearInterval(timer); setMidiTimingReady(false); };
+  }, [preferencesOpen, preferencesTab]);
+  const [beatAdvanceMs, setBeatAdvanceMs] = useState(() => { const saved = Number(localStorage.getItem("pixel-synth-beat-advance-ms")); return Number.isFinite(saved) ? Math.min(250, Math.max(0, saved)) : 0; });
+  const [mainOutputPercent, setMainOutputPercent] = useState(() => { const v = Number(localStorage.getItem("pixel-synth-main-output-percent")); return Number.isFinite(v) && localStorage.getItem("pixel-synth-main-output-percent") !== null ? Math.min(100, Math.max(0, v)) : 100; });
+  const [monitorOutputPercent, setMonitorOutputPercent] = useState(() => { const v = Number(localStorage.getItem("pixel-synth-monitor-output-percent")); return Number.isFinite(v) && localStorage.getItem("pixel-synth-monitor-output-percent") !== null ? Math.min(100, Math.max(0, v)) : 100; });
+  const [monitorModeEnabled, setMonitorModeEnabled] = useState(() => localStorage.getItem("pixel-synth-monitor-mode") !== "false");
+  const [metronomeEnabled, setMetronomeEnabled] = useState(() => localStorage.getItem("pixel-synth-monitor-metronome") === "true");
+  const [metronomeVolume, setMetronomeVolume] = useState(() => { const saved = Number(localStorage.getItem("pixel-synth-monitor-metronome-volume")); return Number.isFinite(saved) ? Math.min(100, Math.max(0, saved)) : 65; });
+  const metronomeEnabledRef = useRef(metronomeEnabled);
+  const metronomeSchedulerEnabledRef = useRef(false);
+  const beatAdvanceRef = useRef(0);
+  useEffect(() => { beatAdvanceRef.current = beatAdvanceMs; }, [beatAdvanceMs]);
+  useEffect(() => { metronomeEnabledRef.current = metronomeEnabled; localStorage.setItem("pixel-synth-monitor-metronome", String(metronomeEnabled)); }, [metronomeEnabled]);
+  const [outputDelaysReady, setOutputDelaysReady] = useState(false);
+  const audioDeviceDesiredRef = useRef({
+    main: localStorage.getItem("pixel-synth-main-output") ?? "",
+    monitor: localStorage.getItem("pixel-synth-monitor-output") ?? "",
+  });
+  const audioDeviceAppliedRef = useRef({ ...audioDeviceDesiredRef.current });
+  const audioDeviceApplyQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const audioDeviceApplySequenceRef = useRef(0);
+  const audioEngineReadyRef = useRef(false);
+  const [songKey, setSongKey] = useState("");
+  const [chordTimeline, setChordTimeline] = useState<MidiChordCue[]>([]);
+  const [message, setMessage] = useState("Engine not initialized");
+  const [toastMessages, setToastMessages] = useState<{ id: number; text: string }[]>([]);
+  const toastSequenceRef = useRef(0);
+  const [busy, setBusy] = useState(false);
+  const lastToastMessage = useRef("");
+  const showToast = useCallback((text: string) => {
+    const id = ++toastSequenceRef.current;
+    setToastMessages(current => [...current.slice(-2), { id, text }]);
+    window.setTimeout(() => setToastMessages(current => current.filter(toast => toast.id !== id)), 5200);
+  }, []);
+  useEffect(() => {
+    const previous = lastToastMessage.current;
+    lastToastMessage.current = message;
+    if (!toastEnabled || !message || message === previous) return;
+    showToast(message);
+  }, [message, toastEnabled, showToast]);
+
+  const [startupLoading, setStartupLoading] = useState(true);
+  const [startupStep, setStartupStep] = useState("Starting up…");
+  const [playbackStopped, setPlaybackStopped] = useState(false);
+  const [channels, setChannels] = useState<MixerChannel[]>(defaultChannels);
+  const [mobileMixerChannel, setSelectedMobileMixerChannel] = useState<number | null>(null);
+  const [androidLandscape, setAndroidLandscape] = useState(() =>
+    Boolean(window.GNSynthAndroid) && window.matchMedia("(orientation: landscape)").matches
+  );
+  useEffect(() => {
+    if (!window.GNSynthAndroid) return;
+    const orientation = window.matchMedia("(orientation: landscape)");
+    const syncOrientation = () => setAndroidLandscape(orientation.matches);
+    syncOrientation();
+    orientation.addEventListener("change", syncOrientation);
+    return () => orientation.removeEventListener("change", syncOrientation);
+  }, []);
+  const selectedMobileMixerChannel = mobileMixerChannel ?? (androidLandscape ? channels[0]?.channel ?? null : null);
+  const mobileStripTouchStartRef = useRef<{ x: number; y: number } | null>(null);
+  // Do not let the autosaver run against the previous song key while a new
+  // song's mixer profile is being restored.
+  const [mixerProfileReady, setMixerProfileReady] = useState(false);
+  const mixerSaveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const mixerSaveTimerRef = useRef<number | null>(null);
+  const playbackSaveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const playbackSaveTimerRef = useRef<number | null>(null);
+  const meterPollBusy = useRef(false);
+  const mixerSectionRef = useRef<HTMLElement>(null);
+  const playlistSectionRef = useRef<HTMLElement>(null);
+  const beatIndicatorRef = useRef<HTMLDivElement>(null);
+  const lyricsProgressRef = useRef<HTMLSpanElement>(null);
+  const lyricsViewportRef = useRef<HTMLDivElement>(null);
+  const liveLyricsRef = useRef<LiveLyrics | null>(null);
+  const mobileTouchStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  const [mobileDrawer, setActiveMobileDrawer] = useState<"mixer" | "playlist" | "controls" | null>(null);
+  const [closingDrawer, setClosingDrawer] = useState<"playlist" | null>(null);
+  const drawerCloseTimer = useRef<number | undefined>(undefined);
+  const cancelMixerCloseRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    window.clearTimeout(drawerCloseTimer.current);
+    cancelMixerCloseRef.current?.();
+  }, []);
+
+  function setMobileDrawer(next: typeof mobileDrawer) {
+    if (!next && !mobileDrawer) return;
+    if (!next && cancelMixerCloseRef.current) return;
+    cancelMixerCloseRef.current?.();
+    window.clearTimeout(drawerCloseTimer.current);
+    const animate = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const mixer = mixerSectionRef.current;
+    if (!next && mobileDrawer === "mixer" && mixer && animate && window.matchMedia("(max-width: 900px)").matches) {
+      // Start the slide without asking React to reconcile the mixer controls.
+      const finish = () => {
+        mixer.removeEventListener("transitionend", onTransitionEnd);
+        window.clearTimeout(fallback);
+        cancelMixerCloseRef.current = null;
+        setActiveMobileDrawer(null);
+      };
+      const onTransitionEnd = (event: TransitionEvent) => {
+        if (event.target === mixer && event.propertyName === "transform") finish();
+      };
+      const fallback = window.setTimeout(finish, 220);
+      cancelMixerCloseRef.current = () => {
+        mixer.removeEventListener("transitionend", onTransitionEnd);
+        window.clearTimeout(fallback);
+        mixer.classList.remove("is-drawer-closing");
+        cancelMixerCloseRef.current = null;
+      };
+      mixer.addEventListener("transitionend", onTransitionEnd);
+      mixer.classList.add("is-drawer-closing");
+      return;
+    }
+    setActiveMobileDrawer(next);
+    if (!next && mobileDrawer === "playlist" && animate) {
+      setClosingDrawer("playlist");
+      drawerCloseTimer.current = window.setTimeout(() => setClosingDrawer(null), 330);
+    } else {
+      setClosingDrawer(null);
+    }
+  }
+
+  function drawerClass(drawer: "mixer" | "playlist") {
+    if (closingDrawer === drawer) return "mobile-drawer-visible is-drawer-closing";
+    return mobileDrawer === drawer ? "mobile-drawer-visible" : "";
+  }
+  const [songQueue, setSongQueue] = useState<string[]>([]);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [draggingQueueIndex, setDraggingQueueIndex] = useState<number | null>(null);
+  const queueDragIndexRef = useRef<number | null>(null);
+  const queueListRef = useRef<HTMLDivElement>(null);
+  const [info, setInfo] = useState<EngineInfo>({ initialized: false, soundfont_id: null, midi_loaded: false });
+  const [engineError, setEngineError] = useState("");
+  useEffect(() => {
+    localStorage.setItem("pixel-synth-main-output-percent", String(mainOutputPercent));
+    localStorage.setItem("pixel-synth-monitor-output-percent", String(monitorOutputPercent));
+    if (info.initialized) void invoke("set_output_bus_volumes", { mainPercent: mainOutputPercent, monitorPercent: monitorOutputPercent }).catch(error => setMessage(`Output level could not be applied: ${String(error)}`));
+  }, [mainOutputPercent, monitorOutputPercent, info.initialized]);
+  useEffect(() => {
+    localStorage.setItem("pixel-synth-monitor-mode", String(monitorModeEnabled));
+    if (info.initialized) void invoke("set_monitor_mode_enabled", { enabled: monitorModeEnabled }).catch(error => setMessage(`Monitor mode could not be applied: ${String(error)}`));
+  }, [monitorModeEnabled, info.initialized]);
+  useEffect(() => {
+    if (!window.GNSynthAndroid) return;
+    void invoke<boolean>("get_virtual_midi_enabled").then(setVirtualMidiEnabled)
+      .catch(error => setVirtualMidiMessage(String(error)));
+  }, []);
+  useEffect(() => {
+    localStorage.setItem("pixel-synth-monitor-metronome-volume", String(metronomeVolume));
+    if (info.initialized) void invoke("set_monitor_metronome", { enabled: metronomeEnabled, volume: metronomeVolume / 100 }).catch(() => {});
+  }, [metronomeEnabled, metronomeVolume, info.initialized]);
+  const [profileState, setProfileState] = useState("No song profile loaded");
+  const [lyricsFontSize, setLyricsFontSize] = useState(36);
+  const [lyrics, setLyrics] = useState<LiveLyrics>({
+    songTitle: "", lyricsAvailable: false, playing: false, currentTick: 0, totalTicks: 0, currentSeconds: 0, totalSeconds: 0,
+    currentLine: "", nextLine: "", currentWord: "", currentLineNumber: 0, totalLines: 0, detectedTempo: 120,
+    currentWordIndex: null, nextHighlightSeconds: null, nextHighlightKind: null, currentBeat: 1, beatsPerBar: 4, beatElapsedSeconds: 0, beatDurationSeconds: 0.5, channelInstruments: Array(16).fill(""),
+  });
+  // Keep the opening lyric visible before the first word-highlight event,
+  // then follow the active word without scrolling the surrounding page.
+  useEffect(() => {
+    const viewport = lyricsViewportRef.current;
+    if (!viewport) return;
+    const activeWord = viewport.querySelector<HTMLElement>(".word-highlight");
+
+    if (!activeWord) {
+      // A new song can inherit the previous song's scroll position. Return to
+      // the top so its first lyric line is visible immediately at playback start.
+      if (viewport.scrollTop > 0) {
+        viewport.scrollTo({ top: 0, behavior: "smooth" });
+      }
+      return;
+    }
+
+    const viewportRect = viewport.getBoundingClientRect();
+    const wordRect = activeWord.getBoundingClientRect();
+    if (wordRect.top < viewportRect.top || wordRect.bottom > viewportRect.bottom) {
+      const offset = wordRect.top - viewportRect.top;
+      viewport.scrollTo({
+        top: Math.max(0, viewport.scrollTop + offset - viewport.clientHeight / 2 + wordRect.height / 2),
+        behavior: "smooth",
+      });
+    }
+  }, [lyrics.songTitle, lyrics.currentLine, lyrics.currentWordIndex, lyrics.nextLine]);
+  const [serverUrl, setServerUrl] = useState("");
+  const lanAddress = serverUrl.match(/https?:\/\/[^\s]+/)?.[0];
+  const midiBridgeDownloadUrl = lanAddress && `${lanAddress.replace(/\/$/, "")}/downloads/gn-midi-bridge.apk`;
+  const midiBridgeWindowsUrl = lanAddress && `${lanAddress.replace(/\/$/, "")}/downloads/gn-midi-bridge.exe`;
+  const [showLanQr, setShowLanQr] = useState(false);
+  const [lanQrSvg, setLanQrSvg] = useState("");
+  const [preferencesQr, setPreferencesQr] = useState<PreferencesQr | null>(null);
+  const [preferencesQrPending, setPreferencesQrPending] = useState(false);
+  const [soundfonts, setSoundfonts] = useState<SoundFontEntry[]>([]);
+  const enabledSoundfonts = soundfonts.filter(sf => sf.id !== null);
+  const [percussionSoundfontPath, setPercussionSoundfontPath] = useState<string | null>(null);
+  const percussionSoundfont = enabledSoundfonts.find(sf => sf.path === percussionSoundfontPath);
+  useEffect(() => {
+    let active = true;
+    invoke<string | null>("get_percussion_soundfont").then(path => {
+      if (active) setPercussionSoundfontPath(path);
+    }).catch(error => {
+      if (active) setMessage(`Could not read the percussion SoundFont setting: ${String(error)}`);
+    });
+    return () => { active = false; };
+  }, []);
+  const [profiles, setProfiles] = useState<ProfileEntry[]>([]);
+  const activeProfileName = profiles.find(profile => profile.active)?.name ?? "Default";
+  const [libraryFolder, setLibraryFolder] = useState("");
+  const [songs, setSongs] = useState<SongEntry[]>([]);
+  const [libraryStartupError, setLibraryStartupError] = useState("");
+  const [sharedMidiFolder, setSharedMidiFolder] = useState<string | null>(null);
+  const [sharedMidiBusy, setSharedMidiBusy] = useState(false);
+  const [sharedMidiStatus, setSharedMidiStatus] = useState("");
+  const [songSearch, setSongSearch] = useState("");
+  const songSearchRef = useRef<HTMLInputElement>(null);
+  const [settledSongSearch, setSettledSongSearch] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSettledSongSearch(songSearch.trim()), 1000);
+    return () => window.clearTimeout(timer);
+  }, [songSearch]);
+  const songsByPath = useMemo(() => new Map(songs.map(song => [song.path, song])), [songs]);
+  const matchingLibrarySongs = useMemo(() => {
+    if (!settledSongSearch) return [];
+    const query = settledSongSearch.toLowerCase();
+    const matches: SongEntry[] = [];
+    for (const song of songs) {
+      if (`${song.number ?? ""} ${song.title}`.toLowerCase().includes(query)) matches.push(song);
+      if (matches.length === 250) break;
+    }
+    return matches;
+  }, [songs, settledSongSearch]);
+  const [selectedLibrarySong, setSelectedLibrarySong] = useState<string | null>(null);
+  const [playlists, setPlaylists] = useState<PlaylistEntry[]>([]);
+  const defaultPlaylistCreationRef = useRef(false);
+  const [selectedPlaylist, setSelectedPlaylist] = useState<number | "">("");
+  const [playlistSongs, setPlaylistSongs] = useState<string[]>([]);
+  const [selectedPlaylistSong, setSelectedPlaylistSong] = useState<string | null>(null);
+  const [movingSongPath, setMovingSongPath] = useState<string | null>(null);
+  const [playlistContext, setPlaylistContext] = useState<{x:number;y:number;path:string}|null>(null);
+  const [draggingPlaylistIndex, setDraggingPlaylistIndex] = useState<number|null>(null);
+  const playlistToolsRef = useRef<HTMLDetailsElement>(null);
+  const playlistListRef = useRef<HTMLDivElement>(null);
+  const playlistDragIndexRef = useRef<number|null>(null);
+  const playlistOrderRef = useRef<string[]>([]);
+  const [playlistDurations, setPlaylistDurations] = useState<Record<string, number>>({});
+  const [playlistAutoplay, setPlaylistAutoplay] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{title:string;message:string;confirmLabel?:string;action:()=>Promise<void>}|null>(null);
+  const [playbackProfileReady, setPlaybackProfileReady] = useState(false);
+  const wasPlayingRef = useRef(false);
+  const advancingRef = useRef(false);
+  const [advancing, setAdvancing] = useState(false);
+  const dockWasPlayingRef = useRef(false);
+  const autoAdvanceHandledRef = useRef("");
+  const songLibraryRef = useRef<HTMLDivElement>(null);
+  const [songLibraryOpen, setSongLibraryOpen] = useState(false);
+  const [tempo, setTempo] = useState(120);
+  const [tempoDraft, setTempoDraft] = useState("120");
+  const [tempoOverrideActive, setTempoOverrideActive] = useState(false);
+  const [transpose, setTranspose] = useState(0);
+  const transposeRef = useRef(0);
+  const [keyTimeline, setKeyTimeline] = useState<DetectedMidiKey[]>([]);
+  const keyCueIndex = keyTimeline.findIndex(cue => cue.tick > lyrics.currentTick);
+  const detectedKey = keyTimeline[keyCueIndex === -1 ? keyTimeline.length - 1 : keyCueIndex - 1];
+  const [masterVolume, setMasterVolume] = useState(200);
+  const [masterVolumeReady, setMasterVolumeReady] = useState(false);
+  const [outputGainDb, setOutputGainDb] = useState(0);
+  const [outputGainReady, setOutputGainReady] = useState(false);
+  const savedOutputGainRef = useRef<number | null>(null);
+  const [channelSoundfonts, setChannelSoundfonts] = useState<(string | null)[]>(Array(16).fill(null));
+  const [channelSoundfontStatus, setChannelSoundfontStatus] = useState<string[]>(Array(16).fill("NOT CHECKED"));
+  const [percussionModes, setPercussionModes] = useState<(boolean | null)[]>(Array(16).fill(null));
+  const [instrumentOverrides, setInstrumentOverrides] = useState<{ enabled: boolean; program: number }[]>(Array.from({ length: 16 }, () => ({ enabled: false, program: 0 })));
+  const [availableSoundFontPrograms, setAvailableSoundFontPrograms] = useState<{ program: number; name: string }[]>([]);
+  const [detectedPercussionChannels, setDetectedPercussionChannels] = useState<boolean[]>(Array(16).fill(false));
+  const [detectedBassChannels, setDetectedBassChannels] = useState<boolean[]>(Array(16).fill(false));
+  const PRIORITY_DEFAULT = "__PIXEL_SYNTH_PRIORITY_DEFAULT__";
+
+  useEffect(() => {
+    localStorage.setItem("pixel-synth-beat-advance-ms", String(beatAdvanceMs));
+  }, [beatAdvanceMs]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.colorScheme = isLightTheme ? "light" : "dark";
+    localStorage.setItem("pixel-synth-theme", theme);
+  }, [theme, isLightTheme]);
+
+  useEffect(() => {
+    const scale = String(displayDpi / 96);
+    document.documentElement.style.zoom = scale;
+    document.documentElement.style.setProperty("--app-display-scale", scale);
+    document.documentElement.style.setProperty("--app-font-family", appFonts[appFont]);
+    localStorage.setItem("pixel-synth-display-dpi", String(displayDpi));
+    localStorage.setItem("pixel-synth-app-font", appFont);
+  }, [displayDpi, appFont]);
+
+  useEffect(() => {
+    if (window.GNSynthAndroid) return;
+    let active = true;
+    const syncFullscreenState = () => {
+      void getCurrentWindow().isFullscreen().then(value => { if (active) setIsFullscreen(value); }).catch(() => undefined);
+    };
+    const fullscreen = localStorage.getItem(fullscreenPreferenceKey) !== "false";
+    void getCurrentWindow().setFullscreen(fullscreen).then(syncFullscreenState, syncFullscreenState);
+    window.addEventListener("resize", syncFullscreenState);
+    window.addEventListener("focus", syncFullscreenState);
+    return () => {
+      active = false;
+      window.removeEventListener("resize", syncFullscreenState);
+      window.removeEventListener("focus", syncFullscreenState);
+    };
+  }, []);
+
+  async function toggleFullscreen() {
+    try {
+      if (window.GNSynthAndroid) {
+        const next = !androidStatusBarHidden;
+        window.GNSynthAndroid.setStatusBarHidden(next);
+        setAndroidStatusBarHidden(next);
+        return;
+      }
+      const next = !await getCurrentWindow().isFullscreen();
+      await getCurrentWindow().setFullscreen(next);
+      localStorage.setItem(fullscreenPreferenceKey, String(next));
+      setIsFullscreen(next);
+    } catch (error) {
+      setMessage(`Fullscreen could not be changed: ${String(error)}`);
+    }
+  }
+
+  function queueAudioDeviceChange(next: { main: string; monitor: string }) {
+    audioDeviceDesiredRef.current = next;
+    setMainDeviceId(next.main);
+    setMonitorDeviceId(next.monitor);
+    localStorage.setItem("pixel-synth-main-output", next.main);
+    localStorage.setItem("pixel-synth-monitor-output", next.monitor);
+    const sequence = ++audioDeviceApplySequenceRef.current;
+    setAudioDeviceApplying(true);
+    setAudioDeviceError("");
+
+    const apply = async () => {
+      try {
+        const result = await invoke<string>("set_audio_output_devices", {
+          mainDeviceId: next.main || null,
+          monitorDeviceId: next.monitor || null,
+        });
+        audioDeviceAppliedRef.current = next;
+        if (sequence === audioDeviceApplySequenceRef.current) {
+          setAudioDeviceError("");
+          setMessage(result);
+        }
+      } catch (error) {
+        if (sequence === audioDeviceApplySequenceRef.current) {
+          const previous = audioDeviceAppliedRef.current;
+          audioDeviceDesiredRef.current = previous;
+          setMainDeviceId(previous.main);
+          setMonitorDeviceId(previous.monitor);
+          localStorage.setItem("pixel-synth-main-output", previous.main);
+          localStorage.setItem("pixel-synth-monitor-output", previous.monitor);
+          setAudioDeviceError(String(error));
+          setMessage(`Audio device switch failed. ${String(error)}`);
+        }
+      }
+    };
+
+    audioDeviceApplyQueueRef.current = audioDeviceApplyQueueRef.current
+      .catch(() => undefined)
+      .then(apply)
+      .finally(() => {
+        if (sequence === audioDeviceApplySequenceRef.current) setAudioDeviceApplying(false);
+      });
+  }
+
+  async function refreshMidiOutputDevices() {
+    setMidiOutputLoading(true);
+    try {
+      const devices = await invoke<MidiOutputDevice[]>("list_midi_output_devices");
+      setMidiOutputDevices(devices);
+      setMessage(`${devices.length} MIDI output port(s) available in the mixer.`);
+    } catch (error) {
+      setMessage(`MIDI output discovery failed: ${String(error)}`);
+    } finally {
+      setMidiOutputLoading(false);
+    }
+  }
+
+  async function updateVirtualMidi(enabled: boolean) {
+    setVirtualMidiBusy(true);
+    setVirtualMidiMessage("");
+    try {
+      await invoke("set_virtual_midi_enabled", { enabled });
+      setVirtualMidiEnabled(enabled);
+      setMidiOutputDevices(await invoke<MidiOutputDevice[]>("list_midi_output_devices"));
+    } catch (error) {
+      setVirtualMidiMessage(String(error));
+    } finally {
+      setVirtualMidiBusy(false);
+    }
+  }
+
+  async function testVirtualMidi() {
+    setVirtualMidiBusy(true);
+    setVirtualMidiMessage("");
+    try {
+      setVirtualMidiMessage(await invoke<string>("send_virtual_midi_test"));
+    } catch (error) {
+      setVirtualMidiMessage(String(error));
+    } finally {
+      setVirtualMidiBusy(false);
+    }
+  }
+
+  async function changeMidiTimingTrim(trimMs: number) {
+    setMidiTimingTrimMs(trimMs);
+    try { await invoke("set_midi_output_timing_trim", { trimMs }); }
+    catch (error) { setMessage(`MIDI timing could not be saved: ${String(error)}`); }
+  }
+
+  async function refreshAudioDevices(): Promise<{ mainDeviceId: string; monitorDeviceId: string }> {
+    try {
+      const devices = await invoke<AudioOutputDevice[]>("list_audio_output_devices");
+      setAudioDevices(devices);
+      setAudioDeviceError("");
+      const defaultDevice = devices.find(device => device.isDefault) ?? devices[0];
+      const savedMain = localStorage.getItem("pixel-synth-main-output");
+      const savedMonitor = localStorage.getItem("pixel-synth-monitor-output") ?? "";
+      // No stored key means first launch: choose Windows default. An explicitly
+      // stored empty string means the user intentionally disabled Main output.
+      const nextMain = savedMain === null
+        ? (defaultDevice?.id ?? "")
+        : (savedMain && devices.some(device => device.id === savedMain) ? savedMain : "");
+      const nextMonitor = savedMonitor && devices.some(device => device.id === savedMonitor) ? savedMonitor : "";
+      const previous = audioDeviceDesiredRef.current;
+      const next = { main: nextMain, monitor: nextMonitor };
+      setMainDeviceId(nextMain);
+      setMonitorDeviceId(nextMonitor);
+      audioDeviceDesiredRef.current = next;
+      localStorage.setItem("pixel-synth-main-output", nextMain);
+      localStorage.setItem("pixel-synth-monitor-output", nextMonitor);
+      if (audioEngineReadyRef.current && (previous.main !== next.main || previous.monitor !== next.monitor)) {
+        queueAudioDeviceChange(next);
+      }
+      return { mainDeviceId: nextMain, monitorDeviceId: nextMonitor };
+    } catch (error) {
+      setAudioDeviceError(String(error));
+      return {
+        mainDeviceId: localStorage.getItem("pixel-synth-main-output") ?? "",
+        monitorDeviceId: localStorage.getItem("pixel-synth-monitor-output") ?? "",
+      };
+    }
+  }
+
+  function chooseMainDevice(id: string) {
+    const next = { ...audioDeviceDesiredRef.current, main: id };
+    if (audioEngineReadyRef.current) queueAudioDeviceChange(next);
+    else {
+      audioDeviceDesiredRef.current = next;
+      setMainDeviceId(id);
+      localStorage.setItem("pixel-synth-main-output", id);
+    }
+  }
+  function chooseMonitorDevice(id: string) {
+    const next = { ...audioDeviceDesiredRef.current, monitor: id };
+    if (audioEngineReadyRef.current) queueAudioDeviceChange(next);
+    else {
+      audioDeviceDesiredRef.current = next;
+      setMonitorDeviceId(id);
+      localStorage.setItem("pixel-synth-monitor-output", id);
+    }
+  }
+
+  async function refreshStatus() {
+    const next = await invoke<EngineInfo>("engine_status");
+    setInfo(next);
+  }
+
+  async function startAudioEngine() {
+    if (busy || info.initialized) return;
+    setBusy(true);
+    setEngineError("");
+    try {
+      const desiredRouting = { ...audioDeviceDesiredRef.current };
+      const result = await invoke<string>("engine_initialize", {
+        mainDeviceId: desiredRouting.main || null,
+        monitorDeviceId: desiredRouting.monitor || null,
+      });
+      audioEngineReadyRef.current = true;
+      const latestRouting = audioDeviceDesiredRef.current;
+      let startupMessage = result;
+      let appliedRouting = desiredRouting;
+      if (latestRouting.main !== desiredRouting.main || latestRouting.monitor !== desiredRouting.monitor) {
+        try {
+          startupMessage = await invoke<string>("set_audio_output_devices", {
+            mainDeviceId: latestRouting.main || null,
+            monitorDeviceId: latestRouting.monitor || null,
+          });
+          appliedRouting = { ...latestRouting };
+        } catch (deviceError) {
+          setAudioDeviceError(String(deviceError));
+          audioDeviceDesiredRef.current = desiredRouting;
+          setMainDeviceId(desiredRouting.main);
+          setMonitorDeviceId(desiredRouting.monitor);
+          localStorage.setItem("pixel-synth-main-output", desiredRouting.main);
+          localStorage.setItem("pixel-synth-monitor-output", desiredRouting.monitor);
+          startupMessage = `Audio engine started, but the device selection made during startup could not be applied: ${String(deviceError)}`;
+        }
+      }
+      audioDeviceAppliedRef.current = { ...appliedRouting };
+      setMessage(startupMessage);
+      await refreshStatus();
+      await refreshSoundfonts();
+    } catch (error) {
+      const detail = String(error);
+      const friendly = `Audio engine could not start: ${detail}. Check the FluidSynth DLLs, Windows output device, and audio format.`;
+      setEngineError(friendly);
+      setMessage(friendly);
+      try { await refreshStatus(); } catch { /* Keep the original startup error visible. */ }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resetAudioEngine() {
+    if (busy) return;
+    const reloadSong = info.midi_loaded && Boolean(songKey) ? songKey : "";
+    setBusy(true);
+    setEngineError("");
+    setPlaybackStopped(true);
+    try {
+      const result = await invoke<string>("reset_audio_engine", {
+        mainDeviceId: audioDeviceDesiredRef.current.main || null,
+        monitorDeviceId: audioDeviceDesiredRef.current.monitor || null,
+      });
+      audioEngineReadyRef.current = true;
+      const restoredSoundfonts = await invoke<SoundFontEntry[]>("list_soundfonts");
+      setSoundfonts(restoredSoundfonts);
+      await refreshStatus();
+      setMessage(result);
+      setBusy(false);
+      if (reloadSong) {
+        await loadLibrarySong(reloadSong, true, restoredSoundfonts);
+        setMessage("Audio engine reset. SoundFonts and the current MIDI song were restored.");
+      }
+    } catch (error) {
+      audioEngineReadyRef.current = false;
+      const detail = `Audio engine reset failed: ${String(error)}`;
+      setEngineError(detail);
+      setMessage(detail);
+      try { await refreshStatus(); } catch { /* Keep the reset error visible. */ }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function run(action: () => Promise<string>) {
+    setBusy(true);
+    try {
+      const result = await action();
+      setMessage(result);
+      await refreshStatus();
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function askForConfirmation(title: string, message: string, action: () => Promise<void>, confirmLabel = "CONFIRM") {
+    setConfirmDialog({ title, message, action, confirmLabel });
+  }
+
+  async function loadSongWithPlaybackGuard(songPath: string) {
+    // A load action always returns to the player, whether it loads immediately
+    // or first asks for confirmation because another song is playing.
+    setSongLibraryOpen(false);
+    setSelectedLibrarySong(null);
+    setSelectedPlaylistSong(null);
+    setMobileDrawer(null);
+    const load = async () => { await loadLibrarySong(songPath); };
+    if (lyrics.playing) {
+      askForConfirmation("Replace current playback?", "A song is currently playing. Stop it and load the selected song?", load, "STOP & LOAD");
+      return;
+    }
+    await load();
+  }
+
+  function songTitleForPath(path: string) {
+    return songsByPath.get(path)?.title || path.split(/[\\/]/).pop() || path;
+  }
+
+  function enqueueSong(songPath: string) {
+    setSongQueue(current => [...current, songPath]);
+    showToast(`${songTitleForPath(songPath)} added to Queue`);
+  }
+  const enqueueSongRef = useRef(enqueueSong);
+  enqueueSongRef.current = enqueueSong;
+
+  function addSongToQueue(songPath: string) {
+    enqueueSong(songPath);
+    setSongLibraryOpen(false);
+    setSelectedLibrarySong(null);
+  }
+
+  function moveQueueSong(from: number, to: number) {
+    if (from === to || from < 0 || to < 0) return;
+    setSongQueue(current => {
+      if (from >= current.length || to >= current.length) return current;
+      const next = [...current];
+      const [item] = next.splice(from, 1);
+      next.splice(to, 0, item);
+      return next;
+    });
+    queueDragIndexRef.current = to;
+    setDraggingQueueIndex(to);
+  }
+
+  function beginQueueDrag(index: number, event: ReactPointerEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    queueDragIndexRef.current = index;
+    setDraggingQueueIndex(index);
+    queueListRef.current?.setPointerCapture(event.pointerId);
+  }
+
+  function moveQueueDragAt(clientY: number) {
+    const from = queueDragIndexRef.current;
+    if (from === null || !queueListRef.current) return;
+    const rows = Array.from(queueListRef.current.querySelectorAll<HTMLElement>(".queue-track"));
+    const target = rows.findIndex(row => clientY < row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2);
+    const to = target < 0 ? rows.length - 1 : target;
+    if (to !== from) moveQueueSong(from, to);
+  }
+
+  function finishQueueDrag() {
+    queueDragIndexRef.current = null;
+    setDraggingQueueIndex(null);
+  }
+
+  const playlistIndex = playlistSongs.indexOf(songKey);
+  const nextPlaylistSong = playlistIndex >= 0 ? playlistSongs[playlistIndex + 1] : undefined;
+  const nextSong = songQueue[0] ?? nextPlaylistSong;
+
+  async function advanceSong(startPlaylistSong: boolean) {
+    if (!nextSong || busy || advancingRef.current) return;
+    const queued = songQueue.length > 0;
+    advancingRef.current = true;
+    setAdvancing(true);
+    wasPlayingRef.current = false;
+    try {
+      if (!await loadLibrarySong(nextSong)) return;
+      if (queued || startPlaylistSong) {
+        await invoke<string>("play_midi");
+        if (queued) setSongQueue(current => {
+          const index = current.indexOf(nextSong);
+          return index < 0 ? current : [...current.slice(0, index), ...current.slice(index + 1)];
+        });
+        setPlaybackStopped(false);
+        await refreshStatus();
+        setMessage(queued ? "Playing next queued song." : "Playing next playlist song.");
+      }
+    } catch (error) {
+      setMessage(`Could not advance playback: ${String(error)}`);
+    } finally {
+      advancingRef.current = false;
+      setAdvancing(false);
+    }
+  }
+
+  async function playSongFromCollection(songPath: string) {
+    // Playing from either collection surface should immediately return to player.
+    setSongLibraryOpen(false);
+    setSelectedLibrarySong(null);
+    setSelectedPlaylistSong(null);
+    setMobileDrawer(null);
+    const start = async () => {
+      if (lyrics.playing || songKey !== songPath || !info.midi_loaded) {
+        if (!await loadLibrarySong(songPath)) return;
+      }
+      else await invoke("apply_mixer", { channels });
+      await invoke<string>("play_midi");
+      setPlaybackStopped(false);
+      await refreshStatus();
+      setMessage("Playback started.");
+    };
+    if (lyrics.playing) {
+      askForConfirmation("Replace current playback?", "A song is currently playing. Stop it and load this song before starting playback?", start, "STOP & PLAY");
+      return;
+    }
+    try { await start(); } catch (error) { setMessage(`Could not start song: ${String(error)}`); }
+  }
+
+  function songPlaybackButtons(song: SongEntry, fromHistory = false) {
+    function runAction(action: (path: string) => Promise<void>) {
+      if (fromHistory) {
+        setPlayedSongsOpen(false);
+      }
+      void action(song.path);
+    }
+    return <>
+      <button data-icon-only type="button" className="btn btn-small song-play-btn" disabled={busy} aria-label={`Play ${song.title}`} onClick={() => runAction(playSongFromCollection)}><Icon name="play" /></button>
+      <button data-icon-only type="button" className="btn btn-small song-load-btn icon-action" disabled={busy} aria-label={`Load ${song.title}`} onClick={() => runAction(loadSongWithPlaybackGuard)}><Icon name="arrow-down" /></button>
+    </>;
+  }
+
+  async function togglePlayback() {
+    if (busy || !info.midi_loaded) return;
+    if (lyrics.playing) {
+      await run(async () => {
+        const result = await invoke<string>("stop_midi");
+        setPlaybackStopped(true);
+        return result;
+      });
+      return;
+    }
+    await run(async () => {
+      await invoke("apply_mixer", { channels });
+      const result = await invoke<string>("play_midi");
+      setPlaybackStopped(false);
+      return result;
+    });
+  }
+
+  async function pickSoundFont() {
+    try {
+      if (window.GNSynthAndroid) {
+        const selected = await requestAndroidPicker("pickSoundFont");
+        if (selected) setSoundfont(selected);
+        return;
+      }
+      const selected = await open({ multiple: false, directory: false, filters: [{ name: "SoundFont files", extensions: ["sf2", "sf3"] }] });
+      if (typeof selected === "string") setSoundfont(selected);
+    } catch (error) {
+      setMessage(`SoundFont selection failed: ${String(error)}`);
+    }
+  }
+
+  async function pickLibraryFolder() {
+    try {
+      if (window.GNSynthAndroid) {
+        setMessage("Choose a MIDI folder. GNSynth will import its MIDI files into app storage.");
+        const selected = await requestAndroidPicker("pickMidiFolder");
+        if (selected) {
+          setLibraryFolder(selected);
+          setMessage("MIDI folder imported into GNSynth. Select SCAN to index its songs.");
+        }
+        return;
+      }
+      const selected = await open({ multiple: false, directory: true });
+      if (typeof selected === "string") setLibraryFolder(selected);
+    } catch (error) {
+      setMessage(`MIDI folder selection failed: ${String(error)}`);
+    }
+  }
+
+  async function refreshSharedMidiFolder(importFiles = false) {
+    setSharedMidiBusy(true);
+    setSharedMidiStatus("");
+    try {
+      const directory = await requestAndroidPicker(importFiles ? "pickSharedMidiFiles" : "requestMidiStorage");
+      if (importFiles && !directory) return;
+      setSharedMidiFolder(directory);
+      await invoke("scan_shared_midi_library", { directory });
+      const library = await invoke<IndexedLibrary>("get_indexed_library");
+      setSongs(library.songs);
+      setSharedMidiStatus(directory ? (importFiles ? "MIDI files added." : "Shared folder scanned.") : "Storage access is off.");
+    } catch (error) {
+      setSharedMidiStatus(`Could not scan the shared folder: ${String(error)}`);
+    } finally {
+      setSharedMidiBusy(false);
+    }
+  }
+
+  async function openPreferencesQr(title: string, url: string) {
+    setPreferencesQrPending(true);
+    try {
+      const svg = await invoke<string>("generate_lan_qr", { url });
+      setPreferencesQr({ title, url, svg });
+    } catch (error) {
+      setMessage(`Could not generate QR code: ${String(error)}`);
+    } finally {
+      setPreferencesQrPending(false);
+    }
+  }
+
+  async function pickLibraryZip() {
+    try {
+      let selected: string | null = null;
+      if (window.GNSynthAndroid) {
+        setMessage("Choose a MIDI ZIP archive. GNSynth will copy the archive, not extract all songs.");
+        selected = await requestAndroidPicker("pickMidiZip");
+      } else {
+        const result = await open({ multiple: false, directory: false, filters: [{ name: "MIDI ZIP archive", extensions: ["zip"] }] });
+        selected = typeof result === "string" ? result : null;
+      }
+      if (selected) {
+        setLibraryFolder(selected);
+        setMessage("MIDI ZIP selected. Scan Library to index its song directory.");
+      }
+    } catch (error) {
+      setMessage(`MIDI ZIP selection failed: ${String(error)}`);
+    }
+  }
+
+  async function loadSoundFont() {
+    await run(() => invoke("load_soundfont", { path: soundfont.trim() }));
+    await refreshSoundfonts();
+  }
+
+  async function refreshSoundfonts() {
+    const items = await invoke<SoundFontEntry[]>("list_soundfonts");
+    setSoundfonts(items);
+  }
+
+  async function resetAllSongSoundfontAssignments() {
+    const confirmed = window.confirm(
+      "Clear explicit SoundFont overrides for ALL songs?\n\nEvery channel will inherit the current highest-priority SoundFont. This default will follow future priority changes. Your SoundFont library, song library, playlists, mixer settings, lyrics, tempo, transpose, and master volume will be preserved.\n\nStop playback before continuing."
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    try {
+      const result = await invoke<string>("reset_all_song_soundfont_profiles");
+      setChannelSoundfonts(Array(16).fill(null));
+      setProfileState("All songs · inheriting SoundFont priority default");
+      setMessage(result);
+      await refreshStatus();
+    } catch (error) {
+      setMessage(`Could not reset SoundFont assignments: ${String(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function moveSoundfont(index: number, direction: -1 | 1) {
+    const target = index + direction;
+    if (target < 0 || target >= soundfonts.length) return;
+    const reordered = [...soundfonts];
+    [reordered[index], reordered[target]] = [reordered[target], reordered[index]];
+    try {
+      const updated = await invoke<SoundFontEntry[]>("set_soundfont_priority", { orderedPaths: reordered.map(item => item.path) });
+      setSoundfonts(updated);
+      setMessage("SoundFont priority updated.");
+    } catch (error) { setMessage(String(error)); }
+  }
+
+  async function toggleSoundfont(sf: SoundFontEntry) {
+    const enabled = sf.id === null;
+    const filename = sf.path.split(/[\\/]/).pop() || sf.path;
+    setBusy(true);
+    try {
+      const updated = await invoke<SoundFontEntry[]>("set_soundfont_enabled", { path: sf.path, enabled });
+      setSoundfonts(updated);
+      if (info.midi_loaded) {
+        const [, statuses] = await invoke<[string, string[]]>("apply_song_soundfont_profile", { channelSoundfonts });
+        setChannelSoundfontStatus(statuses);
+      }
+      await refreshStatus();
+      setMessage(`${filename} ${enabled ? "enabled" : "disabled"}.`);
+    } catch (error) {
+      setMessage(`SoundFont change failed: ${String(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function choosePercussionSoundfont(path: string | null) {
+    setBusy(true);
+    try {
+      const statuses = await invoke<[string, string] | null>("set_percussion_soundfont", { path });
+      setPercussionSoundfontPath(path);
+      if (statuses && info.midi_loaded) {
+        setChannelSoundfontStatus(current => current.map((status, channel) =>
+          (channel === 9 || channel === 10) && channelSoundfonts[channel] === null ? statuses[channel - 9] : status
+        ));
+      }
+      setMessage(path ? "Percussion SoundFont updated." : "Percussion now follows library priority.");
+    } catch (error) {
+      setMessage(`Could not change the percussion SoundFont: ${String(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteSoundfont(path: string) {
+    const filename = path.split(/[\\/]/).pop() || path;
+    askForConfirmation(`Delete “${filename}” from the SoundFont library?`, "This also removes its saved channel assignments from song profiles.", async () => {
+    try {
+      const updated = await invoke<SoundFontEntry[]>("delete_soundfont", { path });
+      setSoundfonts(updated);
+      let replacementMessage = "";
+      if (songKey && info.midi_loaded && updated.length > 0) {
+        const [resolved, resolvedStatuses] = await invoke<[(string | null)[], string[]]>("assign_missing_song_soundfonts", { songKey });
+        setChannelSoundfonts(resolved);
+        setChannelSoundfontStatus(resolvedStatuses);
+        replacementMessage = " Missing channel assignments were reassigned and saved.";
+      } else {
+        setChannelSoundfonts(current => current.map(item => item === path ? null : item));
+      }
+      await refreshStatus();
+      setMessage(`Removed ${filename} from the SoundFont library. The original file remains on disk.${replacementMessage}`);
+    } catch (error) { setMessage(String(error)); }
+    }, "DELETE SOUNDFONT");
+  }
+
+  async function scanLibrary() {
+    const source = libraryFolder.trim();
+    if (!source) { setMessage("Choose a MIDI folder or ZIP archive first."); return; }
+    const isZip = /\.zip(?:$|[?#])/i.test(source);
+    setBusy(true);
+    setMessage(isZip ? "Opening ZIP archive and reading its song directory…" : "Scanning MIDI folder…");
+    try {
+      const items = isZip
+        ? await invoke<SongEntry[]>("scan_midi_zip", { archivePath: source })
+        : await invoke<SongEntry[]>("scan_midi_library", { directory: source });
+      const library = await invoke<IndexedLibrary>("get_indexed_library");
+      setSongs(library.songs);
+      if (items.length === 0) {
+        setMessage(isZip
+          ? "ZIP opened, but no .mid or .midi files were found. Check that the archive contains MIDI files, not another ZIP."
+          : "No .mid or .midi files found in this folder.");
+      } else {
+        setMessage(`Successfully indexed ${items.length.toLocaleString()} MIDI songs${isZip ? " from ZIP archive" : ""}.`);
+      }
+    } catch (error) {
+      setMessage(`MIDI library scan failed: ${String(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function refreshPlaylists() {
+    try {
+      let items = await invoke<PlaylistEntry[]>("list_playlists");
+      if (items.length === 0 && !defaultPlaylistCreationRef.current) {
+        defaultPlaylistCreationRef.current = true;
+        try {
+          await invoke<number>("create_playlist", { name: "Default" });
+          items = await invoke<PlaylistEntry[]>("list_playlists");
+        } finally {
+          defaultPlaylistCreationRef.current = false;
+        }
+      }
+      setPlaylists(items);
+      setSelectedPlaylist(current => current === "" || !items.some(item => item.id === current) ? (items.length ? items[0].id : "") : current);
+    } catch (error) { setMessage(String(error)); }
+  }
+
+  async function flushCurrentSongProfileState() {
+    if (mixerSaveTimerRef.current !== null) { window.clearTimeout(mixerSaveTimerRef.current); mixerSaveTimerRef.current = null; }
+    await mixerSaveQueueRef.current.catch(() => undefined);
+    if (!songKey || !info.initialized || !info.midi_loaded) return;
+    await invoke("apply_mixer", { channels });
+    await invoke("save_mixer_profile", { songKey, channels });
+    if (playbackProfileReady) await queuePlaybackProfileSave(transposeRef.current);
+    await invoke("save_song_soundfont_profile", { songKey, channelSoundfonts });
+    await invoke("save_song_percussion_modes", { songKey, channelModes: percussionModes });
+  }
+
+  async function refreshProfiles() {
+    try { setProfiles(await invoke<ProfileEntry[]>("list_profiles")); }
+    catch (error) { setMessage(`Profile list could not be loaded: ${String(error)}`); }
+  }
+
+  async function createProfile() {
+    const name = window.prompt("Name this Pixel Synth profile:");
+    if (name === null) return;
+    if (lyrics.playing) { setMessage("Stop playback before creating a new profile."); return; }
+    setBusy(true);
+    try {
+      await flushCurrentSongProfileState();
+      const currentSong = songKey && info.midi_loaded ? songKey : "";
+      setProfiles(await invoke<ProfileEntry[]>("create_profile", { name }));
+      const nextSoundfonts = await invoke<SoundFontEntry[]>("list_soundfonts");
+      setSoundfonts(nextSoundfonts);
+      await refreshPlaylists();
+      setMixerProfileReady(false);
+      setPlaybackProfileReady(false);
+      if (currentSong) {
+        await loadLibrarySong(currentSong, true, nextSoundfonts);
+      }
+      setMessage(`Created profile '${name.trim()}' with soundfont.sf2 as its default SoundFont. Changes are saved automatically.`);
+    } catch (error) {
+      setMessage(`Profile creation failed: ${String(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function switchProfile(profile: ProfileEntry) {
+    if (profile.active) return;
+    if (lyrics.playing) { setMessage("Stop playback before switching profiles."); return; }
+    if (!window.confirm(`Switch to '${profile.name}'? The current profile will be saved automatically. Playback will remain stopped.`)) return;
+    setBusy(true);
+    try {
+      await flushCurrentSongProfileState();
+      const currentSong = songKey && info.midi_loaded ? songKey : "";
+      const result = await invoke<string>("switch_profile", { profileId: profile.id });
+      setProfiles(await invoke<ProfileEntry[]>("list_profiles"));
+      const nextSoundfonts = await invoke<SoundFontEntry[]>("list_soundfonts");
+      setSoundfonts(nextSoundfonts);
+      await refreshPlaylists();
+      setMixerProfileReady(false);
+      setPlaybackProfileReady(false);
+      if (currentSong) {
+        await loadLibrarySong(currentSong, true, nextSoundfonts);
+        setProfileState(`Active profile: ${profile.name} · current song settings restored`);
+      } else {
+        setSongKey("");
+        setChannels(defaultChannels());
+        setChannelSoundfonts(Array(16).fill(null));
+        setPercussionModes(Array(16).fill(null));
+        setProfileState(`Active profile: ${profile.name} · load a song to restore its mixer`);
+        setMessage(`${result} Load a song to apply its saved mixer and channel routing.`);
+      }
+    } catch (error) { setMessage(`Profile switch failed: ${String(error)}`); }
+    finally { setBusy(false); }
+  }
+
+  async function renameProfile(profile: ProfileEntry) {
+    const name = window.prompt("Rename profile:", profile.name);
+    if (name === null) return;
+    try { setProfiles(await invoke<ProfileEntry[]>("rename_profile", { profileId: profile.id, name })); setMessage("Profile renamed."); }
+    catch (error) { setMessage(`Profile rename failed: ${String(error)}`); }
+  }
+
+  async function deleteProfile(profile: ProfileEntry) {
+    askForConfirmation(`Delete profile “${profile.name}”?`, "This permanently deletes the profile and its saved profile data. This cannot be undone.", async () => {
+      try { setProfiles(await invoke<ProfileEntry[]>("delete_profile", { profileId: profile.id })); setMessage(`Deleted profile '${profile.name}'.`); }
+      catch (error) { setMessage(`Profile deletion failed: ${String(error)}`); }
+    }, "DELETE PROFILE");
+  }
+
+  async function exportProfile(profile: ProfileEntry) {
+    const path = await save({ defaultPath: `${profile.name.replace(/[^a-z0-9-_ ]/gi, "_")}.pxprofile`, filters: [{ name: "Pixel Synth Profile", extensions: ["pxprofile"] }] });
+    if (!path) return;
+    try { if (profile.active) await flushCurrentSongProfileState(); setMessage(await invoke<string>("export_profile_file", { profileId: profile.id, path })); }
+    catch (error) { setMessage(`Profile export failed: ${String(error)}`); }
+  }
+
+  async function importProfile() {
+    const path = await open({ multiple: false, directory: false, filters: [{ name: "Pixel Synth Profile", extensions: ["pxprofile"] }] });
+    if (typeof path !== "string") return;
+    try { setProfiles(await invoke<ProfileEntry[]>("import_profile_file", { path })); setMessage("Profile imported with its embedded SoundFont files. Select it from the profile list to activate it."); }
+    catch (error) { setMessage(`Profile import failed: ${String(error)}`); }
+  }
+
+  async function backupPlaylists() {
+    try {
+      const path = await save({ defaultPath: "PixelSynth-Playlists.pspl", filters: [{ name: "Pixel Synth Playlist Backup", extensions: ["pspl"] }] });
+      if (!path) return;
+      setMessage(await invoke<string>("export_playlists_file", { path }));
+    } catch (error) { setMessage(`Playlist backup failed: ${String(error)}`); }
+  }
+
+  async function deleteSelectedPlaylist() {
+    if (selectedPlaylist === "") return;
+    const current = playlists.find(item => item.id === selectedPlaylist);
+    if (!current) return;
+    askForConfirmation(`Delete playlist “${current.name}”?`, `This permanently deletes the playlist and its ${current.song_count} saved song entries. Your MIDI files will not be deleted.`, async () => {
+      try {
+        await invoke<string>("delete_playlist", { playlistId: current.id });
+        const remaining = await invoke<PlaylistEntry[]>("list_playlists");
+        setPlaylists(remaining);
+        const nextId = remaining[0]?.id;
+        setSelectedPlaylist(nextId ?? "");
+        setPlaylistSongs(nextId == null ? [] : await invoke<string[]>("get_playlist_songs", { playlistId: nextId }));
+        setMessage(`Playlist “${current.name}” deleted.`);
+      } catch (error) { setMessage(`Playlist deletion failed: ${String(error)}`); }
+    }, "DELETE PLAYLIST");
+  }
+
+  async function importPlaylists() {
+    try {
+      const path = await open({ multiple: false, directory: false, filters: [{ name: "Pixel Synth Playlist Backup", extensions: ["pspl"] }] });
+      if (typeof path !== "string") return;
+      setMessage(await invoke<string>("import_playlists_file", { path }));
+      await refreshPlaylists();
+      if (selectedPlaylist !== "") await refreshPlaylistSongs(selectedPlaylist);
+    } catch (error) { setMessage(`Playlist import failed: ${String(error)}`); }
+  }
+
+  async function refreshPlaylistSongs(playlistId: number) {
+    try { setPlaylistSongs(await invoke<string[]>("get_playlist_songs", { playlistId })); }
+    catch (error) { setMessage(String(error)); setPlaylistSongs([]); }
+  }
+
+  async function createPlaylist() {
+    const name = window.prompt("New playlist name:");
+    if (!name?.trim()) return;
+    try {
+      const id = await invoke<number>("create_playlist", { name });
+      setSelectedPlaylist(id);
+      await refreshPlaylists();
+      setMessage(`Playlist created: ${name}`);
+    } catch (error) { setMessage(String(error)); }
+  }
+
+  async function renameSelectedPlaylist() {
+    if (selectedPlaylist === "") return;
+    const current = playlists.find(item => item.id === selectedPlaylist);
+    const name = window.prompt("Rename playlist:", current?.name ?? "");
+    if (!name?.trim() || name.trim() === current?.name) return;
+    try {
+      const result = await invoke<string>("rename_playlist", { playlistId: selectedPlaylist, name: name.trim() });
+      await refreshPlaylists();
+      setMessage(result);
+    } catch (error) { setMessage(`Playlist rename failed: ${String(error)}`); }
+  }
+
+  async function addToPlaylist(songPath: string) {
+    if (selectedPlaylist === "") { setMessage("Create or select a playlist first."); return; }
+    try {
+      const title = songTitleForPath(songPath);
+      const playlistName = playlists.find(playlist => playlist.id === selectedPlaylist)?.name ?? "Playlist";
+      const added = await invoke<boolean>("add_song_to_playlist", { playlistId: selectedPlaylist, songPath });
+      showToast(added ? `${title} added to ${playlistName}` : `${title} is already in ${playlistName}`);
+      await refreshPlaylists();
+      await refreshPlaylistSongs(selectedPlaylist);
+    } catch (error) { setMessage(String(error)); }
+  }
+
+  async function removeFromPlaylist(songPath: string) {
+    if (selectedPlaylist === "") return;
+    try {
+      await invoke("remove_song_from_playlist", { playlistId: selectedPlaylist, songPath });
+      await refreshPlaylistSongs(selectedPlaylist);
+      await refreshPlaylists();
+      setMessage("Song removed from playlist.");
+    } catch (error) { setMessage(String(error)); }
+  }
+
+  async function moveSongToPlaylist(songPath: string, targetPlaylistId: number) {
+    if (selectedPlaylist === "" || targetPlaylistId === selectedPlaylist) return;
+    const target = playlists.find(item => item.id === targetPlaylistId);
+    try {
+      const result = await invoke<string>("move_song_between_playlists", {
+        sourcePlaylistId: selectedPlaylist,
+        targetPlaylistId,
+        songPath,
+      });
+      setMovingSongPath(null);
+      await refreshPlaylistSongs(selectedPlaylist);
+      await refreshPlaylists();
+      setMessage(`${result} ${target ? `Moved to ${target.name}.` : ""}`);
+    } catch (error) { setMessage(`Move failed: ${String(error)}`); }
+  }
+
+  function beginPlaylistDrag(index: number, event: ReactPointerEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    playlistOrderRef.current = [...playlistSongs];
+    playlistDragIndexRef.current = index;
+    setDraggingPlaylistIndex(index);
+    playlistListRef.current?.setPointerCapture(event.pointerId);
+  }
+
+  function movePlaylistDragAt(clientY: number) {
+    if (playlistDragIndexRef.current === null || !playlistListRef.current) return;
+    const rows = Array.from(playlistListRef.current.querySelectorAll(".playlist-track")) as HTMLElement[];
+    const target = rows.findIndex(row => {
+      const rect = row.getBoundingClientRect();
+      return clientY >= rect.top && clientY <= rect.bottom;
+    });
+    if (target >= 0) movePlaylistDrag(target);
+  }
+
+  function movePlaylistDrag(to: number) {
+    const from = playlistDragIndexRef.current;
+    const current = playlistOrderRef.current;
+    if (from === null || from === to || to < 0 || to >= current.length) return;
+    const reordered = [...current];
+    const [item] = reordered.splice(from, 1);
+    reordered.splice(to, 0, item);
+    playlistOrderRef.current = reordered;
+    playlistDragIndexRef.current = to;
+    setPlaylistSongs(reordered);
+    setDraggingPlaylistIndex(to);
+  }
+
+  async function finishPlaylistDrag() {
+    const wasDragging = playlistDragIndexRef.current !== null;
+    playlistDragIndexRef.current = null;
+    setDraggingPlaylistIndex(null);
+    if (!wasDragging || selectedPlaylist === "") return;
+    const orderedPaths = [...playlistOrderRef.current];
+    try {
+      await invoke("reorder_playlist_songs", { playlistId: selectedPlaylist, songPaths: orderedPaths });
+      await refreshPlaylists();
+      setMessage("Playlist order saved.");
+    } catch (error) {
+      setMessage(`Playlist reorder failed: ${String(error)}`);
+      await refreshPlaylistSongs(selectedPlaylist);
+    }
+  }
+
+  function closePlaylistTools() {
+    if (playlistToolsRef.current) playlistToolsRef.current.open = false;
+  }
+
+  function queueMixerProfileSave(key: string, snapshot: MixerChannel[]) {
+    const save = mixerSaveQueueRef.current.catch(() => undefined).then(() =>
+      invoke<string>("save_mixer_profile", { songKey: key, channels: snapshot })
+    );
+    mixerSaveQueueRef.current = save;
+    return save;
+  }
+
+  function cancelPlaybackProfileSaveTimer() {
+    if (playbackSaveTimerRef.current !== null) {
+      window.clearTimeout(playbackSaveTimerRef.current);
+      playbackSaveTimerRef.current = null;
+    }
+  }
+
+  function queuePlaybackProfileSave(semitones: number, applyTranspose = false) {
+    cancelPlaybackProfileSaveTimer();
+    const snapshot = {
+      songKey, tempo, tempoOverride: tempoOverrideActive, transpose: semitones,
+      masterVolume, mainOutputDelayMs, monitorOutputDelayMs,
+    };
+    const save = playbackSaveQueueRef.current.catch(() => undefined).then(async () => {
+      if (applyTranspose) await invoke("set_midi_transpose", { semitones });
+      if (snapshot.songKey && playbackProfileReady) await invoke("save_song_playback_profile", snapshot);
+    });
+    playbackSaveQueueRef.current = save;
+    return save;
+  }
+
+  async function loadLibrarySong(songPath: string, skipOutgoingSave = false, soundfontsOverride?: SoundFontEntry[]) {
+    setBusy(true);
+    setPlaybackStopped(false);
+    setChordTimeline([]);
+    setKeyTimeline([]);
+    dockWasPlayingRef.current = false;
+    setPlaybackProfileReady(false);
+    setMixerProfileReady(false);
+    cancelPlaybackProfileSaveTimer();
+    try {
+      // Cancel any pending debounce and flush the outgoing song before
+      // changing the active song key or replacing its channel snapshot.
+      if (mixerSaveTimerRef.current !== null) {
+        window.clearTimeout(mixerSaveTimerRef.current);
+        mixerSaveTimerRef.current = null;
+      }
+      if (!skipOutgoingSave && songKey && info.initialized && info.midi_loaded) {
+        if (playbackProfileReady) await queuePlaybackProfileSave(transposeRef.current);
+        // Finish any autosave callback that already started before persisting
+        // the freshest React snapshot for the outgoing song.
+        await mixerSaveQueueRef.current.catch(() => undefined);
+        await invoke("apply_mixer", { channels });
+        await queueMixerProfileSave(songKey, channels);
+      }
+      // Do not query the incoming profile until every earlier write has settled.
+      await mixerSaveQueueRef.current.catch(() => undefined);
+      await playbackSaveQueueRef.current.catch(() => undefined);
+      const result = await invoke<string>("load_midi", { path: songPath });
+      const [keyResult, chordResult] = await Promise.all([
+        invoke<DetectedMidiKey[]>("detect_midi_key", { path: songPath }).catch(() => []),
+        invoke<MidiChordCue[]>("analyze_midi_chords", { path: songPath }).catch(() => []),
+      ]);
+      setKeyTimeline(keyResult);
+      setChordTimeline(chordResult);
+      const profile = await invoke<MixerChannel[]>("get_mixer_profile", { songKey: songPath });
+      await invoke("apply_mixer", { channels: profile });
+      setChannels(profile);
+      // Restore only explicit per-song overrides. Unassigned channels inherit
+      // the current highest-priority SoundFont without saving that default as
+      // a manual override.
+      // Read the saved intent BEFORE the backend replaces unavailable paths
+      // with null/default. The applied profile alone cannot tell us whether a
+      // channel was intentionally unassigned or had a missing saved SoundFont.
+      const savedSfProfile = await invoke<(string | null)[]>("get_song_soundfont_profile", { songKey: songPath });
+      const availableSoundfontPaths = new Set((soundfontsOverride ?? soundfonts).map(sf => sf.path));
+      const unavailableSavedChannels = savedSfProfile.map(path => Boolean(path && !availableSoundfontPaths.has(path)));
+      const [sfProfile, sfStatuses] = await invoke<[(string | null)[], string[]]>("assign_missing_song_soundfonts", { songKey: songPath });
+      setChannelSoundfonts(sfProfile);
+      setChannelSoundfontStatus(sfStatuses.map((status, index) => unavailableSavedChannels[index] ? "UNAVAILABLE · AUTOMATIC" : status));
+      const soundfontApplyMessage = `Restored explicit SoundFont overrides; unassigned channels inherit library priority.`;
+      const [detectedPercussion, detectedBass] = await Promise.all([
+        invoke<boolean[]>("get_detected_percussion_channels"),
+        invoke<boolean[]>("get_detected_bass_channels"),
+      ]);
+      const savedPercussionModes = await invoke<(boolean | null)[]>("get_song_percussion_modes", { songKey: songPath });
+      await invoke("apply_song_percussion_modes", { channelModes: savedPercussionModes });
+      setDetectedPercussionChannels(detectedPercussion);
+      setDetectedBassChannels(detectedBass);
+      setPercussionModes(savedPercussionModes);
+      const live = await invoke<LiveLyrics>("get_live_lyrics");
+      const [savedPlayback, globalMaster] = await Promise.all([
+        invoke<{ tempo: number; tempoOverride: boolean; transpose: number; masterVolume: number; mainOutputDelayMs: number | null; monitorOutputDelayMs: number | null } | null>("get_song_playback_profile", { songKey: songPath }),
+        invoke<number>("get_master_volume")
+      ]);
+      const detectedTempo = live.detectedTempo || 120;
+      const hasTempoOverride = savedPlayback?.tempoOverride ?? false;
+      const restoredTempo = hasTempoOverride ? (savedPlayback?.tempo ?? detectedTempo) : detectedTempo;
+      const restoredTranspose = savedPlayback?.transpose ?? 0;
+      const restoredMaster = savedPlayback?.masterVolume ?? globalMaster;
+      // Output synchronization is an app-wide preference, never a per-song value.
+      // Always restore the global settings so loading a song cannot reset/override them.
+      const globalDelays = await invoke<OutputDelaySettings>("get_output_delays");
+      const restoredMainDelay = globalDelays.mainOutputDelayMs;
+      const restoredMonitorDelay = globalDelays.monitorOutputDelayMs;
+      // Preserve the MIDI file native tempo map by default. Apply a constant
+      // override only when the user explicitly saved a tempo edit.
+      if (hasTempoOverride && savedPlayback?.tempo != null) {
+        await invoke("set_midi_tempo", { bpm: restoredTempo });
+      }
+      await invoke("set_midi_transpose", { semitones: restoredTranspose });
+      await invoke("set_master_volume", { percent: restoredMaster, persistGlobal: false });
+      setLyrics(live);
+      setSongKey(songPath);
+      setTempo(restoredTempo);
+      setTempoDraft(formatTempoDraft(restoredTempo));
+      setTempoOverrideActive(hasTempoOverride);
+      transposeRef.current = restoredTranspose;
+      setTranspose(restoredTranspose);
+      setMasterVolume(restoredMaster);
+      setMasterVolumeReady(true);
+      setMainOutputDelayMs(restoredMainDelay);
+      setMonitorOutputDelayMs(restoredMonitorDelay);
+      setOutputDelaysReady(true);
+      setProfileState("Mixer, SoundFont, tempo, transpose, master + output sync restored for this song");
+      setMessage(result + " " + soundfontApplyMessage + " Next playlist track will load after this song finishes; playback will remain stopped.");
+      await refreshStatus();
+      // Only now may the debounced autosaver write. This prevents the restored
+      // profile from being written under the previous song's key during awaits.
+      setMixerProfileReady(true);
+      setPlaybackProfileReady(true);
+      return true;
+    } catch (error) {
+      // Loading a replacement stops the previous native MIDI player first.
+      // Keep the dock honest if the new file fails its preflight/load stage.
+      setPlaybackStopped(true);
+      setMessage(`Could not load MIDI: ${String(error)}`);
+      try { await refreshStatus(); } catch { /* Preserve the MIDI load error. */ }
+      return false;
+    }
+    finally { setBusy(false); }
+  }
+
+  async function backupAllSongStates() {
+    try {
+      if (mixerSaveTimerRef.current !== null) { window.clearTimeout(mixerSaveTimerRef.current); mixerSaveTimerRef.current = null; }
+      await mixerSaveQueueRef.current.catch(() => undefined);
+      if (songKey) {
+        await invoke("save_mixer_profile", { songKey, channels });
+        await invoke("save_song_soundfont_profile", { songKey, channelSoundfonts });
+        await invoke("save_song_percussion_modes", { songKey, channelModes: percussionModes });
+        if (playbackProfileReady) await queuePlaybackProfileSave(transposeRef.current);
+      }
+      const path = await save({ defaultPath: "PixelSynth-All-Songs.gn", filters: [{ name: "Pixel Synth All Songs Backup", extensions: ["gn"] }] });
+      if (!path) return;
+      setMessage(await invoke<string>("export_all_song_states_file", { path }));
+    } catch (error) { setMessage(`All-songs backup failed: ${String(error)}`); }
+  }
+
+  async function importAllSongStates() {
+    const path = await open({ multiple: false, directory: false, filters: [{ name: "Pixel Synth All Songs Backup", extensions: ["gn"] }] });
+    if (typeof path !== "string") return;
+    try {
+      if (mixerSaveTimerRef.current !== null) { window.clearTimeout(mixerSaveTimerRef.current); mixerSaveTimerRef.current = null; }
+      await mixerSaveQueueRef.current.catch(() => undefined);
+      const result = await invoke<string>("import_all_song_states_file", { path });
+      if (songKey) {
+        setMixerProfileReady(false);
+        setPlaybackProfileReady(false);
+        await loadLibrarySong(songKey, true);
+      }
+      setMessage(result);
+    } catch (error) {
+      setMessage(`All-songs import failed: ${String(error)}`);
+      setMixerProfileReady(true);
+      setPlaybackProfileReady(true);
+    }
+  }
+
+  // Keep LAN song selection on the exact same load path as the desktop LOAD
+  // button, while always using the latest React state snapshot.
+  const remoteLoadRef = useRef<(path: string) => Promise<boolean>>(loadLibrarySong);
+  remoteLoadRef.current = loadLibrarySong;
+
+  async function changeTempo(value: number) {
+    const next = Math.min(300, Math.max(30, Number.isFinite(value) ? Math.round(value) : 120));
+    setTempo(next);
+    setTempoDraft(formatTempoDraft(next));
+    setTempoOverrideActive(true);
+    try { setMessage(await invoke<string>("set_midi_tempo", { bpm: next })); }
+    catch (error) { setMessage(String(error)); }
+  }
+
+  function formatTempoDraft(value: number) {
+    return String(Math.min(999, Math.max(0, Math.round(value))));
+  }
+
+  function commitTempoDraft() {
+    if (!tempoDraft || Number(tempoDraft) === Number(formatTempoDraft(tempo))) {
+      setTempoDraft(formatTempoDraft(tempo));
+      return;
+    }
+    void changeTempo(Number(tempoDraft));
+  }
+
+  async function changeTranspose(value: number) {
+    if (busy || !playbackProfileReady) return;
+    transposeRef.current = value;
+    setTranspose(value);
+    try {
+      await queuePlaybackProfileSave(value, true);
+      if (detectedKey) setMessage("Key changed to " + transposedNote(detectedKey.tonic, value) + " " + detectedKey.mode + ".");
+    }
+    catch (error) { setMessage(String(error)); }
+  }
+
+  const changeTransposeRef = useRef(changeTranspose);
+  changeTransposeRef.current = changeTranspose;
+
+
+  async function seekTo(value: number) {
+    try { setMessage(await invoke<string>("seek_midi", { seconds: value })); }
+    catch (error) { setMessage(String(error)); }
+  }
+
+  function formatTime(value: number) {
+    const safe = Math.max(0, Math.floor(value || 0));
+    return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, "0")}`;
+  }
+
+  async function panicMidi() {
+    try {
+      const result = await invoke<string>("panic_midi");
+      await refreshStatus();
+      const live = await invoke<LiveLyrics>("get_live_lyrics");
+      setLyrics(live);
+      setMessage(result);
+    } catch (error) { setMessage(String(error)); }
+  }
+
+
+  function updateChannel(index: number, patch: Partial<MixerChannel>) {
+    setChannels(current => current.map((channel, i) => i === index ? { ...channel, ...patch } : channel));
+  }
+
+  function applyQuickMute() {
+    const percussion = channels.map((_, index) =>
+      percussionModes[index] ?? (info.midi_loaded ? detectedPercussionChannels[index] : index === 9)
+    );
+    const bass = channels.map((_, index) => {
+      if (percussion[index]) return false;
+      const override = instrumentOverrides[index];
+      if (override?.enabled) return (override.program >= 32 && override.program <= 39) || override.program === 43 || override.program === 87;
+      return info.midi_loaded && detectedBassChannels[index];
+    });
+    const hasBass = bass.some(Boolean);
+    setChannels(current => current.map((channel, index) =>
+      percussion[index] || (hasBass ? bass[index] : index === 1)
+        ? channel
+        : { ...channel, muted: true }
+    ));
+  }
+
+  function unmuteAllChannels() {
+    // One-shot action, deliberately not a toggle or persistent button state.
+    setChannels(current => current.map(channel => ({ ...channel, muted: false })));
+    setMessage("All mixer channels unmuted.");
+  }
+
+  async function updateChannelSoundfont(index: number, selectedPath: string) {
+    const resolvedSelection = selectedPath === PRIORITY_DEFAULT ? null : (selectedPath || null);
+    // Sanitize every assignment before applying. A stale assignment on another
+    // channel must never block this channel's real-time change.
+    const availablePaths = new Set(soundfonts.map(sf => sf.path));
+    const updated = channelSoundfonts.map((path, i) => {
+      const next = i === index ? resolvedSelection : path;
+      return next && !availablePaths.has(next) ? null : next;
+    });
+    const hadFallback = channelSoundfonts.some((path, i) => path !== null && !availablePaths.has(path));
+    setChannelSoundfontStatus(current => current.map((status, i) => i === index ? "APPLYING…" : status));
+    if (!songKey || !info.initialized || !info.midi_loaded) {
+      setChannelSoundfonts(updated);
+      setChannelSoundfontStatus(current => current.map((status, i) => i === index ? (resolvedSelection ? "SELECTED · NOT APPLIED" : "DEFAULT · NOT APPLIED") : status));
+      return;
+    }
+    try {
+      // Apply to FluidSynth immediately, then persist only the sanitized profile.
+      const [routingMessage, appliedStatuses] = await invoke<[string, string[]]>("apply_song_soundfont_profile", { channelSoundfonts: updated });
+      await invoke("save_song_soundfont_profile", { songKey, channelSoundfonts: updated });
+      setChannelSoundfonts(updated);
+      setChannelSoundfontStatus(appliedStatuses);
+      setProfileState("Per-channel SoundFont routing applied and saved");
+      setMessage(`${routingMessage}${hadFallback ? " Missing saved assignments on other channels were switched to the priority default." : ""}`);
+    } catch (error) {
+      setChannelSoundfontStatus(current => current.map((status, i) => i === index ? "FAILED · NOT APPLIED" : status));
+      setMessage(`SoundFont routing failed: ${String(error)}`);
+    }
+  }
+
+  async function updateChannelInstrumentOverride(index: number, enabled: boolean, program: number) {
+    const safeProgram = Math.max(0, Math.min(127, program));
+    if (!info.initialized || !info.midi_loaded) {
+      setMessage(`Cannot change CH ${index + 1} program: load a MIDI song and initialize the audio engine first.`);
+      return;
+    }
+    try {
+      // Apply first. Only commit the UI/profile after FluidSynth confirms that
+      // this channel can select the requested bank/program from loaded SoundFonts.
+      await invoke("set_channel_instrument_override", { channel: index, enabled, program: safeProgram });
+      const updated = instrumentOverrides.map((item, i) => i === index ? { enabled, program: safeProgram } : item);
+      setInstrumentOverrides(updated);
+      if (songKey) localStorage.setItem(`gnsynth-instrument-overrides:${songKey}`, JSON.stringify(updated));
+      setMessage(enabled ? `CH ${index + 1}: instrument override enabled.` : `CH ${index + 1}: original MIDI instrument automation restored.`);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      setMessage(`CH ${index + 1} program change failed: ${reason}`);
+    }
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!info.initialized || !soundfonts.some(sf => sf.id !== null)) {
+      setAvailableSoundFontPrograms([]);
+      return;
+    }
+    invoke<{ program: number; name: string }[]>("list_common_soundfont_programs")
+      .then(programs => { if (!cancelled) setAvailableSoundFontPrograms(programs); })
+      .catch(error => { if (!cancelled) { setAvailableSoundFontPrograms([]); console.warn("Could not enumerate common SoundFont presets", error); } });
+    return () => { cancelled = true; };
+  }, [info.initialized, soundfonts]);
+
+  useEffect(() => {
+    if (!songKey) { setInstrumentOverrides(Array.from({ length: 16 }, () => ({ enabled: false, program: 0 }))); return; }
+    try {
+      const raw = localStorage.getItem(`gnsynth-instrument-overrides:${songKey}`);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(parsed) && parsed.length === 16) setInstrumentOverrides(parsed.map((v: any) => ({ enabled: !!v?.enabled, program: Math.max(0, Math.min(127, Number(v?.program) || 0)) })));
+      else setInstrumentOverrides(Array.from({ length: 16 }, () => ({ enabled: false, program: 0 })));
+    } catch { setInstrumentOverrides(Array.from({ length: 16 }, () => ({ enabled: false, program: 0 }))); }
+  }, [songKey]);
+
+  useEffect(() => {
+    if (!info.initialized || !info.midi_loaded) return;
+    instrumentOverrides.forEach((item, channel) => {
+      void invoke("set_channel_instrument_override", { channel, enabled: item.enabled, program: item.program }).catch(error => console.warn(`Could not restore instrument override for channel ${channel + 1}`, error));
+    });
+  }, [songKey, info.initialized, info.midi_loaded, instrumentOverrides]);
+
+  async function updateChannelPercussionMode(index: number, selectedMode: string) {
+    const mode: boolean | null = selectedMode === "percussion" ? true : selectedMode === "melodic" ? false : null;
+    const updated = percussionModes.map((value, i) => i === index ? mode : value);
+    setPercussionModes(updated);
+    if (!songKey || !info.initialized || !info.midi_loaded) return;
+    try {
+      await invoke<string>("apply_song_percussion_modes", { channelModes: updated });
+      await invoke<string>("save_song_percussion_modes", { songKey, channelModes: updated });
+      setProfileState("Per-channel melodic/percussion modes applied and saved");
+      setMessage(`Channel ${index + 1}: ${mode === null ? "automatic detection" : mode ? "percussion" : "melodic"} mode applied.`);
+    } catch (error) {
+      setMessage(`Channel mode change failed: ${String(error)}`);
+    }
+  }
+
+  useEffect(() => {
+    if (!mixerProfileReady || !songKey || !info.initialized || !info.midi_loaded) return;
+    const keyAtSchedule = songKey;
+    const snapshot = channels.map(channel => ({ ...channel }));
+    const timer = window.setTimeout(async () => {
+      if (mixerSaveTimerRef.current === timer) mixerSaveTimerRef.current = null;
+      // A song switch may have started while this debounce was waiting.
+      if (!mixerProfileReady || keyAtSchedule !== songKey) return;
+      try {
+        // Enqueue apply + persist as one operation. Song switching can then
+        // reliably wait for an in-flight autosave rather than racing its gap.
+        const save = mixerSaveQueueRef.current.catch(() => undefined).then(async () => {
+          await invoke("apply_mixer", { channels: snapshot });
+          await invoke<string>("save_mixer_profile", { songKey: keyAtSchedule, channels: snapshot });
+        });
+        mixerSaveQueueRef.current = save;
+        await save;
+        setProfileState("All 16 channels saved automatically");
+      } catch (error) {
+        setProfileState(`Mixer save/apply issue: ${String(error)}`);
+      }
+    }, 300);
+    mixerSaveTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (mixerSaveTimerRef.current === timer) mixerSaveTimerRef.current = null;
+    };
+  }, [channels, songKey, info.initialized, info.midi_loaded, mixerProfileReady]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      let library: StartupResult = "not_run";
+      let audio: StartupResult = "not_run";
+      let libraryError: AlphaStartupReport["libraryError"] = null;
+      const startupStarted = performance.now();
+      let libraryMs: number | null = null;
+      let audioStarted: number | null = null;
+      let audioMs: number | null = null;
+      try {
+        if (window.GNSynthAndroid) {
+          // Android can display the WebView while native setup is still installing the stock SoundFont.
+          await waitForBackend();
+          if (!active) return;
+          setStartupStep("Indexing MIDI library…");
+          const libraryStarted = performance.now();
+          try {
+            await initializeStarterLibrary();
+            library = "ok";
+          } catch (error) {
+            library = "failed";
+            libraryError = midiIndexErrorCode(error);
+            if (active) setLibraryStartupError(`Bundled MIDI library could not be indexed: ${String(error)}`);
+          } finally {
+            libraryMs = performance.now() - libraryStarted;
+          }
+          if (!active) return;
+          try {
+            const directory = await requestAndroidPicker("getSharedMidiFolder");
+            if (active) setSharedMidiFolder(directory);
+            await invoke("scan_shared_midi_library", { directory });
+          } catch (error) {
+            if (active) setSharedMidiStatus(`Could not scan the shared folder: ${String(error)}`);
+          }
+        }
+        setStartupStep("Loading indexed MIDI library…");
+        try {
+          const cached = await invoke<IndexedLibrary>("get_indexed_library");
+          if (!active) return;
+          setLibraryFolder(cached.directory);
+          setSongs(cached.songs);
+        } catch (error) {
+          if (active) setLibraryStartupError(current => current || `MIDI library could not be loaded: ${String(error)}`);
+        }
+        if (!active) return;
+        try {
+          const gain = await invoke<number>("get_output_gain_db");
+          if (!active) return;
+          savedOutputGainRef.current = gain;
+          setOutputGainDb(gain);
+          setOutputGainReady(true);
+        } catch (error) {
+          if (active) setMessage(`Could not load output gain: ${String(error)}`);
+        }
+        if (!active) return;
+        try {
+          const [master, delays] = await Promise.all([
+          invoke<number>("get_master_volume"),
+          invoke<OutputDelaySettings>("get_output_delays"),
+          refreshPlaylists(), refreshProfiles(), refreshMidiOutputDevices(),
+        ]);
+        if (!active) return;
+        setMasterVolume(master); setMasterVolumeReady(true);
+        setMainOutputDelayMs(delays.mainOutputDelayMs); setMonitorOutputDelayMs(delays.monitorOutputDelayMs); setOutputDelaysReady(true);
+        } catch (settingsError) {
+          if (active) setMessage(`Startup settings could not all be loaded: ${String(settingsError)}`);
+        }
+        if (!active) return;
+
+        setStartupStep("Initializing audio engine…");
+        audioStarted = performance.now();
+        audio = "failed";
+        const routing = await refreshAudioDevices();
+        const result = await invoke<string>("engine_initialize", routing);
+        audio = "ok";
+        audioMs = performance.now() - audioStarted;
+        audioEngineReadyRef.current = true;
+        const desiredDuringStartup = audioDeviceDesiredRef.current;
+        let startupMessage = result;
+        let activeRouting = { main: routing.mainDeviceId, monitor: routing.monitorDeviceId };
+        if (desiredDuringStartup.main !== routing.mainDeviceId || desiredDuringStartup.monitor !== routing.monitorDeviceId) {
+          try {
+            startupMessage = await invoke<string>("set_audio_output_devices", {
+              mainDeviceId: desiredDuringStartup.main || null,
+              monitorDeviceId: desiredDuringStartup.monitor || null,
+            });
+            activeRouting = { ...desiredDuringStartup };
+          } catch (deviceError) {
+            const detail = `Audio engine started, but the device selection made during startup could not be applied: ${String(deviceError)}`;
+            setAudioDeviceError(String(deviceError));
+            setMainDeviceId(activeRouting.main);
+            setMonitorDeviceId(activeRouting.monitor);
+            audioDeviceDesiredRef.current = activeRouting;
+            localStorage.setItem("pixel-synth-main-output", activeRouting.main);
+            localStorage.setItem("pixel-synth-monitor-output", activeRouting.monitor);
+            startupMessage = detail;
+          }
+        }
+        audioDeviceAppliedRef.current = { ...activeRouting };
+        setStartupStep("Loading SoundFonts and mixer state…");
+        if (active) {
+          setMessage(startupMessage); setEngineError("");
+          await refreshStatus();
+          await refreshSoundfonts();
+          await invoke<string>("start_lan_server", { port: 8787 }).then(setServerUrl).catch(error => setMessage(`LAN lyrics server could not start: ${String(error)}`));
+        }
+      } catch (error) {
+        if (active) {
+          const detail = `Startup issue: ${String(error)}`;
+          setEngineError(detail); setMessage(detail);
+        }
+      } finally {
+        if (active) {
+          if (alphaDiagnosticsAvailable) setAlphaStartupReport({
+            library, audio, startupMs: performance.now() - startupStarted, libraryMs,
+            audioMs: audioMs ?? (audioStarted === null ? null : performance.now() - audioStarted),
+            libraryError,
+          });
+          setStartupStep("Ready");
+          window.setTimeout(() => { if (active) setStartupLoading(false); }, 280);
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, [alphaDiagnosticsAvailable]);
+
+  useEffect(() => {
+    if (alphaDiagnosticsEnabled && !alphaDiagnosticsNoticePending && alphaStartupReport) {
+      window.GNSynthAndroid?.reportAlphaStartup?.(JSON.stringify(alphaStartupReport));
+    }
+  }, [alphaDiagnosticsEnabled, alphaDiagnosticsNoticePending, alphaStartupReport]);
+
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void listen("close-confirmation-required", () => {
+      askForConfirmation(
+        "Close Pixel Synth?",
+        "A song is currently playing. Stop playback and close Pixel Synth?",
+        async () => {
+          await invoke<string>("stop_midi");
+          setPlaybackStopped(true);
+          await getCurrentWindow().close();
+        },
+        "STOP & CLOSE APP"
+      );
+    }).then(fn => { if (active) unlisten = fn; else fn(); });
+    return () => { active = false; unlisten?.(); };
+  }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void listen<{ action: string; value?: number; path?: string }>("lan-control", async event => {
+      const { action, value, path } = event.payload;
+      try {
+        if (action === "play") { await invoke("play_midi"); setMessage("Remote playback started."); }
+        else if (action === "stop") { await invoke("stop_midi"); setMessage("Remote playback stopped."); }
+        else if (action === "load" && path) { await remoteLoadRef.current(path); }
+        else if (action === "play_song" && path) {
+          if (await remoteLoadRef.current(path)) {
+            await invoke("play_midi");
+            setPlaybackStopped(false);
+            setMessage("Remote playback started.");
+          }
+        }
+        else if (action === "queue" && path) { enqueueSongRef.current(path); }
+        else if (action === "tempo" && value !== undefined) {
+          await invoke("set_midi_tempo", { bpm: value });
+          setTempo(value);
+          setTempoDraft(formatTempoDraft(value));
+        }
+        else if (action === "transpose" && value !== undefined) { await changeTransposeRef.current(value); }
+        else if (action === "volume" && value !== undefined) { await invoke("set_master_volume", { percent: value, persistGlobal: false }); setMasterVolume(value); }
+        else if (action === "gain" && value !== undefined) {
+          await invoke("set_output_gain_db", { dbValue: value });
+          savedOutputGainRef.current = value;
+          setOutputGainDb(value);
+        }
+        else if (action === "seek" && value !== undefined) { await invoke("seek_midi", { seconds: value }); }
+      } catch (error) { setMessage(`Remote control issue: ${String(error)}`); }
+    }).then(fn => { if (active) unlisten = fn; else fn(); });
+    return () => { active = false; unlisten?.(); };
+  }, []);
+
+  useEffect(() => {
+    setSelectedPlaylistSong(null);
+    if (selectedPlaylist === "") { setPlaylistSongs([]); return; }
+    void refreshPlaylistSongs(selectedPlaylist);
+  }, [selectedPlaylist]);
+
+  useEffect(() => {
+    if (preferencesOpen) {
+      window.GNSynthAndroid?.refreshStatusBarOverlap?.();
+      setPreferencesMounted(true);
+      return;
+    }
+    if (!preferencesMounted) return;
+    const timer = window.setTimeout(() => setPreferencesMounted(false), 260);
+    return () => window.clearTimeout(timer);
+  }, [preferencesOpen, preferencesMounted]);
+
+  useEffect(() => {
+    if (!playedSongsOpen) {
+      setSelectedPlayedSong(null);
+      return;
+    }
+    const dialog = playedSongsDialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+    let active = true;
+    let timer: number | undefined;
+    async function refreshPlayedSongs() {
+      try {
+        const history = await invoke<PlayedSong[]>("list_played_songs");
+        if (active) {
+          setPlayedSongs(history);
+          setPlayedSongsError("");
+        }
+      } catch {
+        if (active) setPlayedSongsError("Could not read playback history.");
+      } finally {
+        if (active) timer = window.setTimeout(refreshPlayedSongs, 1000);
+      }
+    }
+    void refreshPlayedSongs();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [playedSongsOpen]);
+
+  useEffect(() => {
+    const closeToolsOnOutsideTap = (event: PointerEvent) => {
+      const menu = playlistToolsRef.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) {
+        menu.open = false;
+      }
+    };
+    document.addEventListener("pointerdown", closeToolsOnOutsideTap, true);
+    return () => document.removeEventListener("pointerdown", closeToolsOnOutsideTap, true);
+  }, []);
+
+  useEffect(() => { playlistOrderRef.current = [...playlistSongs]; }, [playlistSongs]);
+
+  useEffect(() => {
+    if (selectedPlaylist === "") { setPlaylistAutoplay(false); return; }
+    setPlaylistAutoplay(localStorage.getItem(`pixel-synth-playlist-autoplay-${selectedPlaylist}`) === "true");
+  }, [selectedPlaylist]);
+
+  useEffect(() => {
+    let active = true;
+    if (playlistSongs.length === 0) { setPlaylistDurations({}); return; }
+    invoke<Record<string, number>>("get_midi_durations", { songPaths: playlistSongs })
+      .then(result => { if (active) setPlaylistDurations(result ?? {}); })
+      .catch(error => { if (active) setMessage(`Could not read playlist song durations: ${String(error)}`); });
+    return () => { active = false; };
+  }, [playlistSongs]);
+
+  useEffect(() => {
+    if (!outputGainReady || outputGainDb === savedOutputGainRef.current) return;
+    const timer = window.setTimeout(async () => {
+      savedOutputGainRef.current = outputGainDb;
+      try {
+        setMessage(await invoke<string>("set_output_gain_db", { dbValue: outputGainDb }));
+      } catch (error) {
+        if (savedOutputGainRef.current === outputGainDb) savedOutputGainRef.current = null;
+        setMessage(`Output gain issue: ${String(error)}`);
+      }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [outputGainDb, outputGainReady]);
+
+  useEffect(() => {
+    if (!outputDelaysReady) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        await invoke<string>("set_output_delays", {
+          mainOutputDelayMs,
+          monitorOutputDelayMs,
+          persistGlobal: true,
+        });
+      } catch (error) { setMessage(`Output synchronization issue: ${String(error)}`); }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [mainOutputDelayMs, monitorOutputDelayMs, outputDelaysReady, songKey]);
+
+  useEffect(() => {
+    if (!masterVolumeReady) return;
+    const timer = window.setTimeout(async () => {
+      try { setMessage(await invoke<string>("set_master_volume", { percent: masterVolume, persistGlobal: !songKey })); }
+      catch (error) { setMessage(`Master volume issue: ${String(error)}`); }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [masterVolume, masterVolumeReady]);
+
+  useEffect(() => {
+    if (!songKey || !playbackProfileReady || !info.initialized || !info.midi_loaded) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        await queuePlaybackProfileSave(transposeRef.current);
+        setProfileState("Playback profile saved");
+      } catch (error) { setProfileState(`Playback profile save issue: ${String(error)}`); }
+    }, 250);
+    playbackSaveTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (playbackSaveTimerRef.current === timer) playbackSaveTimerRef.current = null;
+    };
+  }, [songKey, tempo, tempoOverrideActive, transpose, masterVolume, mainOutputDelayMs, monitorOutputDelayMs, playbackProfileReady, info.initialized, info.midi_loaded]);
+
+  // At the end of a playlist song, preload the next track; autoplay optionally starts it.
+  useEffect(() => {
+    const wasPlaying = wasPlayingRef.current;
+    wasPlayingRef.current = lyrics.playing;
+    if (!wasPlaying && lyrics.playing) autoAdvanceHandledRef.current = "";
+    if (!wasPlaying || lyrics.playing || !songKey || lyrics.totalSeconds <= 0) return;
+    if (lyrics.currentSeconds < lyrics.totalSeconds - 0.75) return; // Manual Stop is not an auto-advance.
+    if (autoAdvanceHandledRef.current === songKey) return;
+    if (!nextSong || busy || advancingRef.current) return;
+    autoAdvanceHandledRef.current = songKey;
+    void advanceSong(playlistAutoplay);
+  }, [lyrics.playing, lyrics.currentSeconds, lyrics.totalSeconds, songKey, nextSong, playlistAutoplay, busy]);
+
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    let playing = false;
+    const refreshLyrics = async () => {
+      const started = performance.now();
+      try {
+        const next = await invoke<LiveLyrics>("get_live_lyrics");
+        if (!active) return;
+        const previous = liveLyricsRef.current;
+        liveLyricsRef.current = next;
+        playing = next.playing;
+        if (dockWasPlayingRef.current !== next.playing) setPlaybackStopped(!next.playing);
+        dockWasPlayingRef.current = next.playing;
+
+        // The audio callback owns a repeating, sample-clocked beat schedule.
+        // Re-anchor only at playback start, a real beat boundary, tempo change,
+        // or when the user enables the metronome mid-song. Never reschedule on
+        // every MIDI tick/UI poll: doing so overwrites pending clicks and jitters.
+        const metronomeEnabledNow = metronomeEnabledRef.current;
+        const metronomeJustEnabled = metronomeEnabledNow && !metronomeSchedulerEnabledRef.current;
+        const beatChanged = !!previous && next.currentBeat !== previous.currentBeat;
+        const beatTempoChanged = !!previous && Math.abs((next.beatDurationSeconds || 0.5) - (previous.beatDurationSeconds || 0.5)) > 0.002;
+        const beatSignatureChanged = !!previous && next.beatsPerBar !== previous.beatsPerBar;
+        const transportJumpedBack = !!previous && next.currentTick < previous.currentTick;
+        if (metronomeEnabledNow && next.playing && (!previous?.playing || metronomeJustEnabled || beatChanged || beatTempoChanged || beatSignatureChanged || transportJumpedBack)) {
+          const starting = !previous?.playing || transportJumpedBack;
+          const nextBeat = starting ? Math.max(1, next.currentBeat || 1) : (Math.max(1, next.currentBeat || 1) % Math.max(1, next.beatsPerBar || 4)) + 1;
+          const delaySeconds = starting ? 0 : Math.max(0, (next.beatDurationSeconds || 0.5) - (next.beatElapsedSeconds || 0));
+          const intervalSeconds = Math.max(0.05, next.beatDurationSeconds || 0.5);
+          void invoke("schedule_monitor_metronome", {
+            delayMicros: Math.round(delaySeconds * 1_000_000),
+            intervalMicros: Math.round(intervalSeconds * 1_000_000),
+            beatNumber: nextBeat,
+            beatsPerBar: Math.max(1, next.beatsPerBar || 4),
+          }).catch(() => {});
+        }
+        metronomeSchedulerEnabledRef.current = metronomeEnabledNow;
+        if (previous?.playing && !next.playing) {
+          void invoke("cancel_monitor_metronome").catch(() => {});
+        }
+
+        // High-frequency transport snapshots update tiny visual targets directly.
+        // Keep them out of React state so the whole workstation does not rerender ~30x/sec.
+        const beatRoot = beatIndicatorRef.current;
+        if (beatRoot) {
+          const beatDuration = Math.max(0.001, next.beatDurationSeconds || (60 / Math.max(1, next.detectedTempo || 120)));
+          const advance = next.playing ? Math.floor((next.beatElapsedSeconds + beatAdvanceRef.current / 1000) / beatDuration) : 0;
+          const activeBeat = next.playing ? ((next.currentBeat - 1 + advance) % Math.max(1, next.beatsPerBar || 4)) : -1;
+          for (let index = 0; index < beatRoot.children.length; index++) {
+            beatRoot.children[index].classList.toggle("beat-active", index === activeBeat);
+          }
+        }
+        const progressNode = lyricsProgressRef.current;
+        if (progressNode) {
+          const fraction = next.totalSeconds > 0 ? Math.min(1, Math.max(0, next.currentSeconds / next.totalSeconds)) : 0;
+          const transform = `scaleX(${fraction})`;
+          if (progressNode.style.transform !== transform) progressNode.style.transform = transform;
+        }
+
+        const semanticChanged = !previous || next.songTitle !== previous.songTitle || next.lyricsAvailable !== previous.lyricsAvailable || next.playing !== previous.playing || next.currentLine !== previous.currentLine || next.nextLine !== previous.nextLine || next.currentWordIndex !== previous.currentWordIndex || next.currentBeat !== previous.currentBeat || next.beatsPerBar !== previous.beatsPerBar || next.totalSeconds !== previous.totalSeconds || next.currentLineNumber !== previous.currentLineNumber || next.nextHighlightKind !== previous.nextHighlightKind || Math.ceil(next.nextHighlightSeconds ?? -1) !== Math.ceil(previous.nextHighlightSeconds ?? -1) || (next.channelInstruments || []).some((name, index) => name !== previous.channelInstruments?.[index]);
+        const timeBucketChanged = !previous || Math.floor(next.currentSeconds * 4) !== Math.floor(previous.currentSeconds * 4);
+        if (semanticChanged || timeBucketChanged) setLyrics(next);
+      } catch { /* Engine may not be initialized yet. */ }
+      finally {
+        if (active) {
+          const interval = playing || metronomeEnabledRef.current ? 33 : 120;
+          timer = window.setTimeout(refreshLyrics, Math.max(0, interval - (performance.now() - started)));
+        }
+      }
+    };
+    void refreshLyrics();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, []);
+
+  // Freeze the mixer meters while its drawer closes so only the sheet moves.
+  useEffect(() => {
+    if (focusView) return;
+    const mobileLayout = window.matchMedia("(max-width: 900px)");
+    const fills = mixerSectionRef.current?.querySelectorAll<HTMLElement>("[data-meter-channel]");
+    const indicators = mixerSectionRef.current?.querySelectorAll<HTMLElement>("[data-midi-out-channel]");
+    const paintIndicators = (routed: boolean[], sending: boolean[]) => {
+      indicators?.forEach(indicator => {
+        const channel = Number(indicator.dataset.midiOutChannel);
+        if (indicator.hidden === Boolean(routed[channel])) indicator.hidden = !routed[channel];
+        indicator.classList.toggle("is-sending", Boolean(sending[channel]));
+      });
+    };
+    const paintMeters = (values: number[]) => {
+      fills?.forEach(fill => {
+        const index = Number(fill.dataset.meterChannel);
+        const db = Number.isFinite(values[index]) ? values[index] : -60;
+        const level = `${Math.max(0, Math.min(100, (db + 60) / 60 * 100))}%`;
+        if (fill.style.getPropertyValue("--peak-level") === level) return;
+        fill.style.height = level;
+        fill.style.width = level;
+        fill.style.setProperty("--peak-level", level);
+      });
+    };
+    if (!info.initialized) {
+      paintMeters(Array(16).fill(-60));
+      paintIndicators([], []);
+      return;
+    }
+    let active = true;
+    const poll = async () => {
+      if (meterPollBusy.current || cancelMixerCloseRef.current || (mobileLayout.matches && mobileDrawer !== "mixer")) return;
+      meterPollBusy.current = true;
+      try {
+        const [values, routed, sending] = await invoke<[number[], boolean[], boolean[]]>("get_mixer_indicators");
+        if (active && !cancelMixerCloseRef.current) {
+          paintMeters(values);
+          paintIndicators(routed, sending);
+        }
+      } catch { /* Engine may be shutting down; playback remains independent. */ }
+      finally { meterPollBusy.current = false; }
+    };
+    void poll();
+    const timer = window.setInterval(() => { void poll(); }, 50);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [info.initialized, focusView, mobileDrawer, selectedMobileMixerChannel]);
+
+  useEffect(() => {
+    if (!window.GNSynthAndroid) return;
+    window.__gnsynthHandleAndroidBack = () => {
+      const scanner = document.querySelector(".midi-qr-dialog[open]");
+      if (scanner) {
+        scanner.dispatchEvent(new Event("cancel", { cancelable: true }));
+      } else if (alphaDiagnosticsNoticePending && !startupLoading) {
+        chooseAlphaDiagnostics(false);
+      } else if (preferencesQr) {
+        setPreferencesQr(null);
+      } else if (confirmDialog) {
+        setConfirmDialog(null);
+      } else if (queueOpen) {
+        setQueueOpen(false);
+      } else if (preferencesOpen) {
+        setPreferencesOpen(false);
+      } else if (songLibraryOpen) {
+        setSongLibraryOpen(false);
+        setSelectedLibrarySong(null);
+      } else if (mobileDrawer) {
+        setMobileDrawer(null);
+      } else {
+        return Boolean(closingDrawer || preferencesMounted);
+      }
+      return true;
+    };
+    return () => { delete window.__gnsynthHandleAndroidBack; };
+  });
+
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && !songLibraryRef.current?.contains(target)) {
+        setSongLibraryOpen(false);
+        setSelectedLibrarySong(null);
+      }
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !document.querySelector(".preferences-qr-dialog[open]")) {
+        if (!window.GNSynthAndroid) setActiveMobileDrawer(null);
+        setFocusView(false);
+        setSongLibraryOpen(false);
+        setSelectedLibrarySong(null);
+        setPreferencesOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onEscape);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onEscape);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      if ((event.ctrlKey || event.metaKey) && key === "r") {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (event.ctrlKey && event.code === "Space") {
+        const target = event.target as HTMLElement | null;
+        const typing = !!target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+        if (!typing) {
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+          void togglePlayback();
+        }
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && key === "p") {
+        event.preventDefault(); void panicMidi();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [lyrics.playing, busy, info.midi_loaded, channels]);
+
+  const soloCount = useMemo(() => channels.filter(c => c.solo).length, [channels]);
+  // The lyrics progress bar is only rendered when a lyric timeline is available.
+  // Keep the value finite and bounded so malformed/empty timing data cannot
+  // break the React render tree.
+  const progress = Number.isFinite(lyrics.currentSeconds)
+    && Number.isFinite(lyrics.totalSeconds)
+    && lyrics.totalSeconds > 0
+      ? Math.min(100, Math.max(0, (lyrics.currentSeconds / lyrics.totalSeconds) * 100))
+      : 0;
+  const chordNameAt = (cue: MidiChordCue) => transposedNote(cue.root, transpose) + cue.suffix;
+  const recentChords = useMemo(() => {
+    const recent: typeof chordTimeline = [];
+    for (let index = chordTimeline.length - 1; index >= 0 && recent.length < 4; index--) {
+      const cue = chordTimeline[index];
+      if (cue.tick <= lyrics.currentTick && !cue.clear) recent.push(cue);
+    }
+    return recent.reverse();
+  }, [chordTimeline, lyrics.currentTick]);
+  const currentChord = recentChords[recentChords.length - 1];
+  const keyLabel = detectedKey ? transposedNote(detectedKey.tonic, transpose) + " " + detectedKey.mode :
+    (transpose === 0 ? "Unknown" : `${transpose > 0 ? "+" : ""}${transpose} st`);
+  const originalKey = keyTimeline[0]?.tick === 0 ? keyTimeline[0].label : null;
+  const transposeStepper = <div className="key-stepper">
+    <button data-icon-only type="button" aria-label="Transpose down" disabled={busy || !playbackProfileReady || transpose <= -12} onClick={() => void changeTranspose(transpose - 1)}><Icon name="minus" /></button>
+    <strong title={originalKey ? "Opening key " + originalKey : "Opening key could not be detected"}>{keyLabel}</strong>
+    <button data-icon-only type="button" aria-label="Transpose up" disabled={busy || !playbackProfileReady || transpose >= 12} onClick={() => void changeTranspose(transpose + 1)}><Icon name="plus" /></button>
+  </div>;
+  const seekMax = Math.max(1, lyrics.totalSeconds);
+  const playbackPosition = <GuardedRange aria-label="Playback position in seconds" min={0} max={seekMax} step={0.1} value={Math.min(lyrics.currentSeconds, seekMax)} disabled={busy || !info.midi_loaded} onValueChange={value => void seekTo(value)} />;
+  const playbackTime = <b>{formatTime(lyrics.currentSeconds)} / {formatTime(lyrics.totalSeconds)}</b>;
+  const outputGainSlider = <input aria-label="Output gain" type="range" min="-12" max="12" step="0.5" value={outputGainDb} disabled={!outputGainReady} onChange={event => setOutputGainDb(event.currentTarget.valueAsNumber)} />;
+  const masterVolumeSlider = <GuardedRange aria-label="Master volume" min="0" max="300" step="5" value={masterVolume} onValueChange={value => setMasterVolume(value)} />;
+  const outputGainReadout = <b>{outputGainDb > 0 ? "+" : ""}{outputGainDb.toFixed(1)} dB</b>;
+  const bottomDockSliders = <>
+    <label className="system-dock-control system-dock-seek">TIME {playbackTime}{playbackPosition}</label>
+    <label className="system-dock-control">MASTER <b>{masterVolume}%</b>{masterVolumeSlider}</label>
+    <label className="system-dock-control"><span><span className="dock-gain-prefix">OUTPUT </span>GAIN</span>{outputGainReadout}{outputGainSlider}</label>
+  </>;
+  const tempoStepper = <div>
+    <button data-icon-only type="button" aria-label="Decrease tempo" disabled={!info.midi_loaded} onClick={() => void changeTempo(Math.round(tempo) - 1)}><Icon name="minus" /></button>
+    <input className="tempo-input" aria-label="Tempo in BPM" type="text" inputMode="numeric" maxLength={3} disabled={!info.midi_loaded} value={tempoDraft}
+      onChange={event => { if (/^[0-9]{0,3}$/.test(event.currentTarget.value)) setTempoDraft(event.currentTarget.value); }}
+      onBlur={commitTempoDraft} onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+    <button data-icon-only type="button" aria-label="Increase tempo" disabled={!info.midi_loaded} onClick={() => void changeTempo(Math.round(tempo) + 1)}><Icon name="plus" /></button>
+  </div>;
+
+
+  return (
+    <main className={`app-shell ${window.GNSynthAndroid ? "android-app" : "desktop-app"}${focusView ? " is-focus-view" : ""}${androidStatusBarHidden ? " android-status-bar-hidden" : ""}`}>
+      {startupLoading && <div className="startup-splash">
+        <div className="startup-content">
+          <img className="startup-brand-mark app-logo" src={logo} alt="" />
+          <div className="startup-wordmark">GNSynth</div>
+          <div className="startup-loader" aria-hidden="true"><span /></div>
+          <div className="startup-step" role="status">{startupStep}</div>
+        </div>
+      </div>}
+      <div className={`top-playback-dock ${lyrics.playing ? "status-playing" : playbackStopped ? "status-stopped" : "status-normal"}`}>
+        <div className="dock-song">
+          <div className="dock-song-copy"><small>NOW PLAYING</small><div className="dock-song-title-row"><NowPlayingTitle title={lyrics.songTitle || songKey.split(/[\\/]/).pop() || "NO SONG LOADED"} /><div ref={beatIndicatorRef} className={`dock-beat-indicator ${lyrics.playing ? "beat-running" : ""}`} role="img" aria-label={`Beat ${lyrics.playing ? (((lyrics.currentBeat - 1 + Math.floor((lyrics.beatElapsedSeconds + beatAdvanceMs / 1000) / Math.max(0.001, lyrics.beatDurationSeconds))) % Math.max(1, lyrics.beatsPerBar || 4)) + 1) : "idle"} of ${lyrics.beatsPerBar || 4}`} title={`MIDI beat · ${tempo} BPM · visual advance ${beatAdvanceMs} ms`}>
+            {Array.from({ length: 4 }, (_, index) => {
+              const beatDuration = Math.max(0.001, lyrics.beatDurationSeconds || (60 / Math.max(1, tempo)));
+              const beatAdvance = lyrics.playing ? Math.floor((lyrics.beatElapsedSeconds + beatAdvanceMs / 1000) / beatDuration) : 0;
+              const activeBeat = lyrics.playing ? ((lyrics.currentBeat - 1 + beatAdvance) % Math.max(1, lyrics.beatsPerBar || 4)) : -1;
+              return <span key={index} className={activeBeat === index ? "beat-active" : ""}/>;
+            })}
+          </div></div></div>
+          <button data-icon-only type="button" className="dock-utility-btn focus-view-toggle" aria-pressed={focusView} aria-label={focusView ? "Exit Focus" : "Focus View"} onClick={() => {
+            if (!focusView) {
+              setMobileDrawer(null);
+              setSongLibraryOpen(false);
+              setSelectedLibrarySong(null);
+            }
+            setFocusView(!focusView);
+          }}><Icon name={focusView ? "minimize" : "maximize"} /></button>
+        </div>
+
+        <div className="lan-server-wrap">
+          <button type="button" className="lan-auto-status" disabled={!serverUrl} aria-expanded={showLanQr} title={serverUrl || "Starting local network server…"} onClick={async () => {
+            if (showLanQr) { setShowLanQr(false); return; }
+            const address = serverUrl.match(/https?:\/\/[^\s]+/)?.[0];
+            if (!address) return;
+            try { const svg = await invoke<string>("generate_lan_qr", { url: address }); setLanQrSvg(svg); setShowLanQr(true); }
+            catch (error) { setMessage(`Could not generate LAN QR code: ${String(error)}`); }
+          }}><Icon name="qr-code" /> {serverUrl ? (serverUrl.match(/https?:\/\/[^\s]+/)?.[0] || "LAN SERVER · AUTO") : "LAN STARTING…"}</button>
+          {showLanQr && lanQrSvg && <div className="lan-qr-popover"><img alt="Scan to open Pixel Synth remote control" src={`data:image/svg+xml,${encodeURIComponent(lanQrSvg)}`} /><small>SCAN TO CONNECT</small></div>}
+        </div>
+        <div className="top-dock-utility-controls">
+          <button className="dock-utility-btn desktop-theme-toggle" onClick={() => setTheme(alternateTheme)} aria-label={`Switch to ${appThemes[alternateTheme]} theme`}><Icon name={isLightTheme ? "moon" : "sun"} /> {isLightTheme ? "DARK" : "LIGHT"}</button>
+          <button className="dock-utility-btn preferences-launch-btn" onClick={() => setPreferencesOpen(true)}><Icon name="settings" /> PREFERENCES</button>
+        </div>
+      </div>
+      <nav className="mobile-primary-nav" aria-label="Main navigation">
+        <button type="button" aria-label="Mixer" aria-expanded={mobileDrawer === "mixer"} aria-controls="app-mixer" onClick={() => {
+          if (!window.GNSynthAndroid) setSelectedMobileMixerChannel(current => current ?? channels[0]?.channel ?? null);
+          setMobileDrawer("mixer");
+        }}><Icon name="sliders-horizontal" /><span className="landscape-nav-label">Mixer</span></button>
+        <div ref={songLibraryRef} className={`top-song-library ${songLibraryOpen ? "is-open" : ""}`}>
+          <button type="button" className="song-library-trigger" aria-label="Song Library" aria-expanded={songLibraryOpen} onClick={() => setSongLibraryOpen(open => !open)}><Icon name="music" /><span className="song-library-label">Song Library</span></button>
+          <div className={`top-song-menu ${songLibraryOpen ? "is-open" : "is-closed"}`} aria-hidden={!songLibraryOpen} inert={!songLibraryOpen}>
+            <div className="top-library-toolbar">
+              <input ref={songSearchRef} className="library-search" aria-label="Search song number or title" value={songSearch} onChange={e => setSongSearch(e.target.value)} placeholder="Search song number or title…"/>
+              <button data-icon-only type="button" className="library-menu-close" aria-label={songSearch ? "Clear search" : "Close song library"} onClick={() => {
+                setSelectedLibrarySong(null);
+                if (songSearch) {
+                  setSongSearch("");
+                  setSettledSongSearch("");
+                  songSearchRef.current?.focus();
+                } else {
+                  setSongLibraryOpen(false);
+                }
+              }}><Icon name="x" /></button>
+            </div>
+            <div className="library-list">{songSearch.trim() !== settledSongSearch || !settledSongSearch ? <div className="library-empty">Search by song number or title.</div> : matchingLibrarySongs.map(song => <div className={`library-song ${selectedLibrarySong === song.path ? "library-song-selected" : ""} ${songKey === song.path && info.midi_loaded ? (lyrics.playing ? "library-song-playing" : "library-song-loaded") : ""}`} key={song.path} onClick={() => setSelectedLibrarySong(current => current === song.path ? null : song.path)}>
+              <span className="song-title">{song.title}</span>
+              {songKey === song.path && info.midi_loaded && <span className={`song-library-state ${lyrics.playing ? "is-playing" : "is-loaded"}`}>{lyrics.playing ? "● PLAYING" : "● LOADED"}</span>}
+              {selectedLibrarySong === song.path && <div className="library-song-actions" onClick={e => e.stopPropagation()}>
+                {songPlaybackButtons(song)}
+                <button data-icon-only className="btn btn-small song-queue-btn icon-action" aria-label={`Queue ${song.title}`} onClick={() => addSongToQueue(song.path)}><Icon name="list-plus" /></button>
+                <button className="btn btn-small song-add-btn" aria-label={`Add ${song.title} to playlist`} onClick={() => addToPlaylist(song.path)}><Icon name="list-plus" /> LIST</button>
+              </div>}
+            </div>)}{settledSongSearch && songs.length === 0 && <div className="library-empty">No songs indexed yet. Choose your MIDI folder and scan the library.</div>}{settledSongSearch && songs.length > 0 && matchingLibrarySongs.length === 0 && <div className="library-empty">No matching songs found.</div>}</div>
+          </div>
+        </div>
+        <button type="button" className="queue-nav-button" onClick={() => setQueueOpen(true)} aria-label="Queue">{songQueue.length === 0 && <Icon name="list-ordered" />}<span className="landscape-nav-label">Queue</span>{songQueue.length > 0 && <span className="queue-count-banner">{songQueue.length}</span>}</button>
+        <button type="button" onClick={() => {
+          if (!window.GNSynthAndroid && window.matchMedia("(min-width: 901px)").matches) {
+            playlistSectionRef.current?.scrollIntoView({ block: "nearest" });
+          } else {
+            setMobileDrawer("playlist");
+          }
+        }} aria-label="Playlist"><Icon name="list-music" /><span className="landscape-nav-label">Playlist</span></button>
+        <button data-icon-only type="button" className="mobile-more-controls" onClick={() => setMobileDrawer("controls")} aria-label="More controls"><Icon name="ellipsis" /></button>
+      </nav>
+
+
+
+
+
+
+      {preferencesMounted && <div className={`preferences-overlay ${preferencesOpen ? "is-open" : "is-closing"}`} inert={!preferencesOpen || confirmDialog !== null} role="presentation" onMouseDown={e => { if (e.target === e.currentTarget) setPreferencesOpen(false); }}>
+        <section className="preferences-window" role="dialog" aria-modal="true" aria-labelledby="preferences-title">
+          <header className="preferences-header">
+            <div className="preferences-heading"><img className="preferences-app-icon app-logo" src={logo} alt="GNSynth" /><div><h2 id="preferences-title">Preferences</h2></div></div>
+            <button data-icon-only className="preferences-close" onClick={() => setPreferencesOpen(false)} aria-label="Close preferences"><Icon name="x" /></button>
+          </header>
+          <div className="preferences-body">
+            <button type="button" className="preferences-mobile-menu-toggle" aria-expanded={preferencesMenuOpen} aria-controls="preferences-section-menu" onClick={() => setPreferencesMenuOpen(open => !open)}><Icon name="menu" /> {preferenceSections[preferencesTab]}<Icon className="preferences-menu-chevron" name={preferencesMenuOpen ? "chevron-up" : "chevron-down"} /></button>
+            <nav id="preferences-section-menu" className={`preferences-sidebar${preferencesMenuOpen ? " is-mobile-open" : ""}`} aria-label="Preference sections">
+              <button type="button" aria-current={preferencesTab === "general" ? "page" : undefined} className={preferencesTab === "general" ? "active" : ""} onClick={() => { setPreferencesTab("general"); setPreferencesMenuOpen(false); }}><Icon name="settings" /> General</button>
+              <button type="button" aria-current={preferencesTab === "audio" ? "page" : undefined} className={preferencesTab === "audio" ? "active" : ""} onClick={() => { setPreferencesTab("audio"); setPreferencesMenuOpen(false); }}><Icon name="headphones" /> Audio Outputs <small>{audioDevices.length}</small></button>
+              <button type="button" aria-current={preferencesTab === "midi" ? "page" : undefined} className={preferencesTab === "midi" ? "active" : ""} onClick={() => { setPreferencesTab("midi"); setPreferencesMenuOpen(false); }}><Icon name="music" /> MIDI Outputs</button>
+              <button type="button" aria-current={preferencesTab === "library" ? "page" : undefined} className={preferencesTab === "library" ? "active" : ""} onClick={() => { setPreferencesTab("library"); setPreferencesMenuOpen(false); }}><Icon name="music" /> MIDI Library <small>{songs.length}</small></button>
+              <button type="button" aria-current={preferencesTab === "soundfonts" ? "page" : undefined} className={preferencesTab === "soundfonts" ? "active" : ""} onClick={() => { setPreferencesTab("soundfonts"); setPreferencesMenuOpen(false); }}><Icon name="audio-lines" /> SoundFont Library <small>{soundfonts.length}</small></button>
+              <button type="button" aria-current={preferencesTab === "profiles" ? "page" : undefined} className={preferencesTab === "profiles" ? "active" : ""} onClick={() => { setPreferencesTab("profiles"); setPreferencesMenuOpen(false); }}><Icon name="users" /> Profiles <small>{profiles.length}</small></button>
+              <button type="button" aria-current={preferencesTab === "security" ? "page" : undefined} className={preferencesTab === "security" ? "active" : ""} onClick={() => { setPreferencesTab("security"); setPreferencesMenuOpen(false); }}><Icon name="lock" /> Web Security</button>
+              <button type="button" aria-current={preferencesTab === "backup" ? "page" : undefined} className={preferencesTab === "backup" ? "active" : ""} onClick={() => { setPreferencesTab("backup"); setPreferencesMenuOpen(false); }}><Icon name="download" /> Backup & Import</button>
+            </nav>
+            <div className="preferences-content">
+              {preferencesTab === "general" && <div className="preferences-panel">
+                <div className="preferences-panel-title"><h3>General</h3></div>
+                <div className="preferences-general-settings">
+                  <label><span><strong>Display DPI</strong><small>Scales the app interface.</small></span><select aria-label="Display DPI" value={displayDpi} onChange={event => setDisplayDpi(Number(event.currentTarget.value))}>
+                    {displayDpiOptions.map(dpi => <option key={dpi} value={dpi}>{dpi} DPI ({Math.round(dpi / 96 * 100)}%)</option>)}
+                  </select></label>
+                  <label><strong>Font Chooser</strong><select value={appFont} onChange={event => setAppFont(event.currentTarget.value as keyof typeof appFonts)}>
+                    {Object.keys(appFonts).map(font => <option key={font}>{font}</option>)}
+                  </select></label>
+                  <label><strong>Theme</strong><select value={theme} onChange={event => {
+                    const value = event.currentTarget.value;
+                    if (isAppTheme(value)) setTheme(value);
+                  }}>
+                    {Object.entries(appThemes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select></label>
+                  <label><strong>Toast Notifications</strong><input type="checkbox" role="switch" checked={toastEnabled} onChange={event => {
+                    const enabled = event.currentTarget.checked;
+                    setToastEnabled(enabled);
+                    setToastMessages([]);
+                    localStorage.setItem("pixel-synth-toast-enabled", String(enabled));
+                  }} /></label>
+                  <label><span><strong>Full Screen</strong></span><input type="checkbox" role="switch" aria-label="Full Screen" checked={window.GNSynthAndroid ? androidStatusBarHidden : isFullscreen} onChange={() => void toggleFullscreen()} /></label>
+                  {alphaDiagnosticsAvailable && <label>
+                    <span><strong>Share alpha diagnostics</strong><small>{alphaDiagnosticsDetails}</small></span>
+                    <input type="checkbox" role="switch" aria-label="Share alpha diagnostics" checked={alphaDiagnosticsEnabled}
+                      onChange={event => chooseAlphaDiagnostics(event.currentTarget.checked)} />
+                  </label>}
+                </div>
+              </div>}
+              {preferencesTab === "library" && <div className="preferences-panel">
+                <div className="preferences-panel-title"><div><h3>MIDI Song Library</h3></div><span className="preferences-count">{songs.length} SONGS</span></div>
+                {libraryStartupError && <p role="alert">{libraryStartupError}</p>}
+                {window.GNSynthAndroid && <div className="preferences-setting-card">
+                  <div><strong>Shared MIDI folder</strong><p>Internal storage / GNSynth / Midi Files</p>
+                    {sharedMidiStatus && <p role="status">{sharedMidiStatus}</p>}
+                  </div>
+                  <div className="midi-library-preferences-actions">
+                    {sharedMidiFolder && <button type="button" className="btn" disabled={busy || sharedMidiBusy}
+                      onClick={() => void refreshSharedMidiFolder(true)}><Icon name="plus" /> Add MIDI files</button>}
+                    <button type="button" className="btn" disabled={busy || sharedMidiBusy} onClick={() => void refreshSharedMidiFolder()}>
+                      <Icon name={sharedMidiFolder ? "scan" : "folder-open"} />
+                      {sharedMidiBusy ? "Working…" : sharedMidiFolder ? "Scan shared folder" : "Allow storage access"}
+                    </button>
+                  </div>
+                </div>}
+                <div className="midi-library-preferences">
+                  <label className="audio-device-field"><span>MIDI LIBRARY FOLDER</span><input readOnly value={libraryFolder} placeholder="Choose MIDI library folder"/></label>
+                  <div className="midi-library-preferences-actions">
+                    <button className="btn" onClick={pickLibraryFolder}><Icon name="folder-open" /> BROWSE FOLDER</button>
+                    <button className="btn" onClick={pickLibraryZip}><Icon name="file-archive" /> CHOOSE ZIP</button>
+                    <button className="btn btn-primary" disabled={busy || !libraryFolder.trim()} onClick={() => void scanLibrary()}><Icon name="scan" /> SCAN LIBRARY</button>
+                  </div>
+
+                </div>
+              </div>}
+              {preferencesTab === "profiles" && <div className="preferences-panel">
+                <div className="preferences-panel-title"><div><h3>Profiles</h3></div><span className="preferences-count">{profiles.length} PROFILES</span></div>
+                
+            <div className="top-profile-content">
+<div className="profile-menu-heading"><strong>PROFILE MANAGER</strong><small>Song mixer · SoundFonts · Playlists</small></div>
+            {profiles.map(profile => <div className={`profile-entry ${profile.active ? "profile-entry-active" : ""}`} key={profile.id}>
+              <button type="button" className="profile-switch-btn" disabled={busy || profile.active || lyrics.playing} onClick={() => void switchProfile(profile)}><Icon name={profile.active ? "circle-check" : "circle"} /><span>{profile.name}</span></button>
+              <button className="btn btn-small" onClick={() => void exportProfile(profile)}><Icon name="download" /> EXPORT</button>
+              <button data-icon-only className="btn btn-small" aria-label="Rename profile" onClick={() => void renameProfile(profile)}><Icon name="pencil" /></button>
+              <button data-icon-only className="btn btn-small btn-danger" aria-label="Delete profile" disabled={profile.active || profiles.length <= 1} onClick={() => void deleteProfile(profile)}><Icon name="x" /></button>
+            </div>)}
+            <div className="profile-menu-actions">
+              <button className="btn btn-primary" disabled={busy} onClick={() => void createProfile()}><Icon name="plus" /> NEW PROFILE</button>
+              <button className="btn" disabled={busy} onClick={() => void importProfile()}><Icon name="upload" /> IMPORT .PXPROFILE</button>
+            </div>
+            <small className="profile-menu-note">Exports include the actual SF2 files, mixer states, channel assignments, percussion modes, playback settings and playlists. MIDI library and audio-device preferences remain shared.</small>
+</div>
+          
+              </div>}
+              {preferencesTab === "soundfonts" && <div className="preferences-panel soundfont-library">
+                <div className="preferences-panel-title"><div><h3>SoundFont Library</h3></div><span className="preferences-count">{enabledSoundfonts.length} ENABLED</span></div>
+                  <label className="soundfont-percussion-field">
+                    <span><strong>Default Percussion SoundFont</strong><small>Channel 10 and channel 11 when detected as percussion.</small></span>
+                    <select aria-label="Default Percussion SoundFont" value={percussionSoundfontPath ?? ""} disabled={busy} onChange={event => void choosePercussionSoundfont(event.currentTarget.value || null)}>
+                      <option value="">Follow library priority</option>
+                      {percussionSoundfontPath && !percussionSoundfont && <option value={percussionSoundfontPath} disabled>{percussionSoundfontPath.split(/[\\/]/).pop()} unavailable</option>}
+                      {enabledSoundfonts.map(sf => <option key={sf.path} value={sf.path}>{sf.path.split(/[\\/]/).pop()}</option>)}
+                    </select>
+                  </label>
+                <div className="soundfont-add">
+                  <div className="file-picker-row">
+                    <input readOnly value={soundfont} title={soundfont} aria-label="Selected SoundFont file" placeholder="Choose a SoundFont file…" />
+                    <button type="button" className="btn" onClick={pickSoundFont}><Icon name="folder-open" /> Browse</button>
+                  </div>
+                  <button type="button" className="btn btn-primary" disabled={busy || !info.initialized || !soundfont.trim()} onClick={loadSoundFont}><Icon name="arrow-down" /> Load SoundFont</button>
+                </div>
+                <div className="soundfont-library-list">
+                  {soundfonts.length === 0 && <small>No SoundFonts in the library.</small>}
+                  {soundfonts.map((sf, index) => {
+                    const filename = sf.path.split(/[\\/]/).pop() || sf.path;
+                    const enabled = sf.id !== null;
+                    return <div className="soundfont-library-entry" key={sf.path}>
+                      <div className="soundfont-library-name">
+                        <strong title={filename}>{filename}</strong>
+                        <small>Priority {sf.priority}</small>
+                      </div>
+                      <div className="soundfont-row-actions">
+                        <button type="button" role="switch" aria-checked={enabled} aria-label={filename} className="btn btn-small soundfont-enable" disabled={busy || !info.initialized} onClick={() => void toggleSoundfont(sf)}>{enabled ? "On" : "Off"}</button>
+                        <button data-icon-only type="button" className="btn btn-small" aria-label={`Increase priority for ${filename}`} disabled={busy || index === 0} onClick={() => void moveSoundfont(index, -1)}><Icon name="arrow-up" /></button>
+                        <button data-icon-only type="button" className="btn btn-small" aria-label={`Decrease priority for ${filename}`} disabled={busy || index === soundfonts.length - 1} onClick={() => void moveSoundfont(index, 1)}><Icon name="arrow-down" /></button>
+                        <button data-icon-only type="button" className="btn btn-small btn-danger" aria-label={`Delete ${filename}`} disabled={busy} onClick={() => void deleteSoundfont(sf.path)}><Icon name="trash-2" /></button>
+                      </div>
+                    </div>;
+                  })}
+                </div>
+                <div className="soundfont-reset-row">
+                  <button type="button" className="btn btn-small btn-danger" disabled={busy} onClick={() => void resetAllSongSoundfontAssignments()}>Reset all song assignments</button>
+                  <small>Reassigns saved song channels to the highest-priority loaded SoundFont.</small>
+                </div>
+              </div>}
+              {preferencesTab === "audio" && <div className="preferences-panel">
+                <div className="preferences-panel-title"><div><h3>Audio Outputs</h3></div><span className="preferences-count">{audioDevices.length} DEVICES</span></div>
+                
+        <div className="top-audio-menu">
+<div className="preferences-setting-card audio-engine-preference"><div><strong>Audio Engine</strong><small className="engine-preference-status"><span className={info.initialized ? "status-dot on" : "status-dot"}/>{info.initialized ? "Engine ready" : "Engine offline"}</small></div><button className="btn btn-primary" disabled={busy} onClick={() => void (info.initialized ? resetAudioEngine() : startAudioEngine())}>{busy ? (info.initialized ? "RESETTING…" : "STARTING…") : (info.initialized ? "RESET ENGINE" : "START / RETRY")}</button></div>
+<div className="audio-routing-grid">
+          <label className="audio-device-field"><span>MAIN OUTPUT · SPEAKERS</span><select value={mainDeviceId} disabled={audioDeviceApplying} onChange={e => chooseMainDevice(e.target.value)}><option value="">Not selected</option>{audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}{device.isDefault ? " · DEFAULT" : ""}</option>)}</select></label>
+          <label className="audio-device-field"><span>MONITOR OUTPUT · HEADPHONES</span><select value={monitorDeviceId} disabled={audioDeviceApplying} onChange={e => chooseMonitorDevice(e.target.value)}><option value="">Not selected</option>{audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}{device.isDefault ? " · DEFAULT" : ""}</option>)}</select></label>
+          <button className="btn" onClick={() => void refreshAudioDevices()}><Icon name="refresh-cw" /> {audioDeviceApplying ? "APPLYING…" : "REFRESH DEVICES"}</button>
+        </div>
+        <div className="audio-device-note">{!info.initialized ? "Audio engine is offline or starting. Device selections are saved and will be used when the engine starts." : audioDeviceApplying ? "Applying audio device change…" : !mainDeviceId ? "Main output is not selected, so the Main mix is silent. The internal render clock stays active so Monitor output can still play." : monitorDeviceId && monitorDeviceId === mainDeviceId ? "Main and Monitor share this device. Both independent mixes are routed to the same output; Monitor Send and Main mute controls remain separate." : monitorDeviceId ? "Dual output is active. Main plays the full mix; Monitor plays channels with MON SEND above 0%, even when those channels are muted on Main." : "Select a Monitor endpoint to enable the Monitor mix. Monitor follows each channel's MON SEND and remains independent of Main mute."} {info.initialized ? "Device changes apply immediately while audio is running." : ""}</div>
+        <div className="beat-sync-panel">
+          <div className="output-sync-heading"><strong>BEAT INDICATOR TIMING</strong><span>{beatAdvanceMs} ms advance</span></div>
+          <label className="output-delay-control"><span><b>VISUAL BEAT ADVANCE</b><strong>{beatAdvanceMs} ms</strong></span><GuardedRange min="0" max="250" step="1" value={beatAdvanceMs} onValueChange={value => setBeatAdvanceMs(value)} /><small>Moves the visual beat ahead to compensate for display or polling delay. Does not alter audio playback.</small></label>
+        </div>
+        <div className="output-sync-panel">
+          <div className="output-sync-heading"><strong>OUTPUT SYNCHRONIZATION</strong><span>0–1000 ms · 1 ms steps</span></div>
+          <div className="output-sync-controls">
+            <div className="output-delay-control"><span><b>MAIN OUTPUT DELAY</b><strong>{mainOutputDelayMs} ms</strong></span><div className="output-delay-slider-row"><button data-icon-only type="button" className="output-delay-step" aria-label="Decrease Main output delay by 1 millisecond" disabled={!outputDelaysReady || mainOutputDelayMs <= 0} onClick={() => setMainOutputDelayMs(value => Math.max(0, value - 1))}><Icon name="minus" /></button><GuardedRange aria-label="Main output delay" min="0" max="1000" step="1" value={mainOutputDelayMs} disabled={!outputDelaysReady} onValueChange={value => setMainOutputDelayMs(value)} /><button data-icon-only type="button" className="output-delay-step" aria-label="Increase Main output delay by 1 millisecond" disabled={!outputDelaysReady || mainOutputDelayMs >= 1000} onClick={() => setMainOutputDelayMs(value => Math.min(1000, value + 1))}><Icon name="plus" /></button></div><small>Use when Main needs additional delay.</small></div>
+            <div className="output-delay-control"><span><b>MONITOR OUTPUT DELAY</b><strong>{monitorOutputDelayMs} ms</strong></span><div className="output-delay-slider-row"><button data-icon-only type="button" className="output-delay-step" aria-label="Decrease Monitor output delay by 1 millisecond" disabled={!outputDelaysReady || monitorOutputDelayMs <= 0} onClick={() => setMonitorOutputDelayMs(value => Math.max(0, value - 1))}><Icon name="minus" /></button><GuardedRange aria-label="Monitor output delay" min="0" max="1000" step="1" value={monitorOutputDelayMs} disabled={!outputDelaysReady} onValueChange={value => setMonitorOutputDelayMs(value)} /><button data-icon-only type="button" className="output-delay-step" aria-label="Increase Monitor output delay by 1 millisecond" disabled={!outputDelaysReady || monitorOutputDelayMs >= 1000} onClick={() => setMonitorOutputDelayMs(value => Math.min(1000, value + 1))}><Icon name="plus" /></button></div><small>Use when Monitor needs additional delay.</small></div>
+          </div>
+          <div className="audio-device-note">For Bluetooth Main + wired headphones, increase the delay on whichever output arrives first until both are aligned. Changes crossfade smoothly while playback continues. Delay settings are saved globally and per song.</div>
+        </div>
+        {audioDeviceError && <div className="audio-device-error">Audio device issue: {audioDeviceError}</div>}
+</div>
+      
+              </div>}
+              {preferencesTab === "midi" && <div className="preferences-panel">
+                <div className="preferences-panel-title">
+                  <div><h3>MIDI Outputs</h3></div>
+                </div>
+                <section className="preferences-setting-card midi-output-card" aria-labelledby="midi-output-level-title">
+                  <div className="midi-output-card-header">
+                    <div><strong id="midi-output-level-title">MIDI Output Level</strong></div>
+                    <label className="midi-output-switch">
+                      <input type="checkbox" role="switch" aria-labelledby="midi-output-level-title" checked={midiOutputLevel ?? false}
+                        disabled={midiOutputLevel === null || midiOutputLevelBusy}
+                        onChange={event => void updateMidiOutputLevel(event.currentTarget.checked)} />
+                      <span aria-hidden="true">{midiOutputLevel ? "On" : "Off"}</span>
+                    </label>
+                  </div>
+                  {midiOutputLevelError && <p role="alert">{midiOutputLevelError}</p>}
+                </section>
+                <section className="preferences-setting-card midi-output-card" aria-labelledby="force-midi-out-title">
+                  <div className="midi-output-card-header">
+                    <div><strong id="force-midi-out-title">Force MIDI Out</strong></div>
+                    <label className="midi-output-switch">
+                      <input type="checkbox" role="switch" aria-labelledby="force-midi-out-title" checked={forceMidiOut?.enabled ?? false}
+                        disabled={!forceMidiOut || forceMidiOutBusy}
+                        onChange={event => void updateForceMidiOut({ enabled: event.currentTarget.checked })} />
+                      <span aria-hidden="true">{forceMidiOut?.enabled ? "On" : "Off"}</span>
+                    </label>
+                  </div>
+                  {forceMidiOut && <div className="force-midi-output-ports">
+                    {(["bassOutput", "percussionOutput"] as const).map(key => <label key={key}>
+                      <span>{key === "bassOutput" ? "Bass MIDI output" : "Percussion MIDI output"}</span>
+                      <select value={forceMidiOut[key]} disabled={forceMidiOutBusy} onChange={event => void updateForceMidiOut({ [key]: event.currentTarget.value })}>
+                        <option value="">Internal (FluidSynth)</option>
+                        {forceMidiOut[key] && !midiOutputDevices.some(device => device.id === forceMidiOut[key]) &&
+                          <option value={forceMidiOut[key]} disabled>Saved port unavailable</option>}
+                        {midiOutputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
+                      </select>
+                    </label>)}
+                  </div>}
+                  {forceMidiOutError && <p role="alert">{forceMidiOutError}</p>}
+                </section>
+                {window.GNSynthAndroid && <section className="preferences-setting-card midi-output-card" aria-labelledby="virtual-midi-title">
+                  <div className="midi-output-card-header">
+                    <div><strong id="virtual-midi-title">Virtual MIDI Out</strong></div>
+                    <label className="midi-output-switch">
+                      <input type="checkbox" role="switch" aria-labelledby="virtual-midi-title" checked={virtualMidiEnabled === true} disabled={virtualMidiBusy || virtualMidiEnabled === null} onChange={event => void updateVirtualMidi(event.currentTarget.checked)} />
+                      <span aria-hidden="true">{virtualMidiEnabled ? "On" : "Off"}</span>
+                    </label>
+                  </div>
+                  {virtualMidiEnabled && <>
+                    <p>Select the same GNSynth MIDI OUT port in the mixer and as the MIDI source in the receiving app.</p>
+                    <div className="midi-output-actions">
+                      <button type="button" className="btn" disabled={virtualMidiBusy} onClick={() => void testVirtualMidi()}>
+                        <Icon name="music" /> Test port 1
+                      </button>
+                    </div>
+                  </>}
+                  {virtualMidiMessage && <p role="status">{virtualMidiMessage}</p>}
+                </section>}
+                <div>
+                  <strong>Wi-Fi MIDI</strong>
+                  
+                  <button type="button" className="btn midi-bridge-download-button" onClick={() => { setPreferencesTab("security"); setPreferencesMenuOpen(false); }}>
+                    <Icon name="download" /> Get GN MIDI Bridge
+                  </button>
+                </div>
+                {wifiMidiError && <p role="status">{wifiMidiError}</p>}
+                {wifiMidiOutputs.map(output => <WifiMidiOutput key={output.id} saved={output}
+                  available={midiOutputDevices.some(device => device.id === output.id)}
+                  onToast={showToast}
+                  onSave={async settings => {
+                    setWifiMidiOutputs(outputs => outputs.map(output => output.id === settings.id ? settings : output));
+                    setMidiOutputDevices(await invoke<MidiOutputDevice[]>("list_midi_output_devices"));
+                  }} />)}
+                <section className="preferences-setting-card midi-output-card" aria-labelledby="midi-ports-title">
+                  <div className="midi-output-card-header">
+                    <div><strong id="midi-ports-title">Available MIDI ports</strong><p role="status">{midiOutputDevices.length ? midiOutputDevices.map(device => device.name).join(" · ") : "No external ports available."}</p></div>
+                    <button type="button" className="btn" disabled={midiOutputLoading} onClick={() => void refreshMidiOutputDevices()}><Icon name="refresh-cw" /> {midiOutputLoading ? "Scanning…" : "Refresh ports"}</button>
+                  </div>
+                  <div className="output-delay-control">
+                    <span><b>MIDI OUT TIMING TRIM</b><strong>{midiTimingTrimMs > 0 ? "+" : ""}{midiTimingTrimMs} ms</strong></span>
+                    <div className="output-delay-slider-row">
+                      <button data-icon-only type="button" className="output-delay-step" aria-label="Decrease MIDI Out timing trim by 5 milliseconds"
+                        disabled={!midiTimingReady || midiTimingTrimMs <= MIDI_TIMING_TRIM_MIN}
+                        onClick={() => void changeMidiTimingTrim(Math.max(MIDI_TIMING_TRIM_MIN, midiTimingTrimMs - MIDI_TIMING_TRIM_BUTTON_STEP))}>
+                        <Icon name="minus" />
+                      </button>
+                      <GuardedRange aria-label="MIDI Out timing trim" min={MIDI_TIMING_TRIM_MIN} max={MIDI_TIMING_TRIM_MAX} step={1}
+                        value={midiTimingTrimMs} disabled={!midiTimingReady} onValueChange={value => void changeMidiTimingTrim(value)} />
+                      <button data-icon-only type="button" className="output-delay-step" aria-label="Increase MIDI Out timing trim by 5 milliseconds"
+                        disabled={!midiTimingReady || midiTimingTrimMs >= MIDI_TIMING_TRIM_MAX}
+                        onClick={() => void changeMidiTimingTrim(Math.min(MIDI_TIMING_TRIM_MAX, midiTimingTrimMs + MIDI_TIMING_TRIM_BUTTON_STEP))}>
+                        <Icon name="plus" />
+                      </button>
+                    </div>
+                    <small>{midiAudioLatencyMs > 0 ? `Estimated audio latency ${midiAudioLatencyMs} ms. ` : ""}Increase the trim if MIDI still sounds early.</small>
+                  </div>
+                </section>
+              </div>}
+              {preferencesTab === "security" && <div className="preferences-panel">
+                <div className="preferences-panel-title"><div><h3>Web Security</h3></div></div>
+                <div className="preferences-setting-card"><strong>LAN Remote Control</strong>
+                  <button type="button" className="btn" disabled={!lanAddress || preferencesQrPending} aria-haspopup="dialog"
+                    onClick={() => { if (lanAddress) void openPreferencesQr("LAN Remote Control", lanAddress); }}>
+                    <Icon name="qr-code" /> Show QR
+                  </button>
+                </div>
+                <section className="preferences-setting-card midi-bridge-downloads" aria-labelledby="midi-bridge-downloads-title">
+                  <strong id="midi-bridge-downloads-title">GN MIDI Bridge Downloads</strong>
+                  {[
+                    { platform: "Android", fileType: "APK", url: midiBridgeDownloadUrl },
+                    { platform: "Windows", fileType: "EXE", url: midiBridgeWindowsUrl },
+                  ].map(({ platform, fileType, url }) => {
+                    return <div className="midi-bridge-download-row" key={platform}>
+                      <div className="midi-bridge-platform">
+                        <Icon name={platform === "Android" ? "android" : "windows"} />
+                        <strong>{platform}</strong>
+                        <span>{fileType}</span>
+                      </div>
+                      <div className="midi-bridge-download-controls">
+                        <button type="button" className="btn" disabled={!url || preferencesQrPending} aria-haspopup="dialog"
+                          aria-label={`Show ${platform} download QR code`} onClick={() => { if (url) void openPreferencesQr(`GN MIDI Bridge for ${platform}`, url); }}>
+                          <Icon name="qr-code" /> Show QR
+                        </button>
+                      </div>
+                    </div>;
+                  })}
+                </section>
+                <div className="preferences-setting-card"><div><strong>LAN Web Control Password</strong></div><button className="btn btn-primary" onClick={async () => { const password = window.prompt("Enter a new web control password (4–128 characters):"); if (password === null) return; try { setMessage(await invoke<string>("change_web_password", { newPassword: password })); } catch (error) { setMessage(`Password change failed: ${String(error)}`); } }}><Icon name="lock" /> CHANGE PASSWORD</button></div>
+
+              </div>}
+              {preferencesTab === "backup" && <div className="preferences-panel">
+                <div className="preferences-panel-title"><div><h3>Backup & Import</h3></div></div>
+                <div className="preferences-setting-card"><div><strong>All Songs Backup · .GN</strong></div><button type="button" className="btn btn-primary" disabled={busy} onClick={() => void backupAllSongStates()}><Icon name="download" /> BACKUP ALL .GN</button></div>
+                <div className="preferences-setting-card"><div><strong>Import All Songs · .GN</strong></div><button type="button" className="btn" disabled={busy} onClick={() => void importAllSongStates()}><Icon name="upload" /> IMPORT ALL .GN</button></div>
+                <div className="preferences-info-note">Profile backups (.pxprofile) are managed in the Profiles section and include the profile's actual SoundFont files. The .gn backup is for song settings across the library.</div>
+              </div>}
+            </div>
+          </div>
+          <footer className="preferences-footer">
+            <div className="preferences-footer-actions">
+              <button type="button" className="btn" disabled={!info.initialized} onClick={() => void invoke<string>("play_output_sync_test").then(setMessage).catch(error => setMessage(`Sync test issue: ${String(error)}`))}><Icon name="play" /> Test Tone</button>
+              <button type="button" className="btn" aria-haspopup="dialog" onClick={() => {
+                setPreferencesOpen(false);
+                setPlayedSongsOpen(true);
+              }}><Icon name="history" /> Played Songs</button>
+              <button type="button" className="btn" onClick={() => setPreferencesOpen(false)}><Icon name="check" /> DONE</button>
+            </div>
+          </footer>
+        </section>
+      </div>}
+
+      {playedSongsOpen && <dialog ref={playedSongsDialogRef} className="played-songs-dialog" aria-labelledby="played-songs-title"
+        onCancel={event => { event.preventDefault(); setPlayedSongsOpen(false); }}
+        onClick={event => { if (event.target === event.currentTarget) setPlayedSongsOpen(false); }}>
+        <section className="played-songs">
+          <div className="played-songs-heading">
+            <h2 id="played-songs-title">Played Songs</h2>
+            <div className="played-songs-header-actions">
+              {playedSongs && <span className="preferences-count">{playedSongs.length} / 100</span>}
+              <button data-icon-only type="button" className="preferences-close" aria-label="Close played songs" onClick={() => setPlayedSongsOpen(false)}><Icon name="x" /></button>
+            </div>
+          </div>
+          {playedSongsError && <div className="library-empty" role="status">{playedSongsError}</div>}
+          {!playedSongsError && !playedSongs && <div className="library-empty">Loading playback history…</div>}
+          {!playedSongsError && playedSongs?.length === 0 && <div className="library-empty">No songs played yet.</div>}
+          {Boolean(playedSongs?.length) && <ul className="played-songs-list">
+            {playedSongs?.map(song => {
+              const selected = selectedPlayedSong === song.id;
+              return <li key={song.id} className={`library-song${selected ? " library-song-selected" : ""}`}>
+                <button type="button" className="played-song-details" aria-expanded={selected} onClick={() => setSelectedPlayedSong(selected ? null : song.id)}>
+                  <span className="played-song-title">
+                    <span className="song-title">{song.title}</span>
+                  </span>
+                  <span className="played-song-meta">
+                    <time dateTime={song.playedAt}>{playedSongDate.format(new Date(song.playedAt))}</time>
+                    <span>{formatTime(song.playedSeconds)} played</span>
+                  </span>
+                </button>
+                {selected && <div className="library-song-actions">{songPlaybackButtons(song, true)}</div>}
+              </li>;
+            })}
+          </ul>}
+        </section>
+      </dialog>}
+
+      <div className="two-column-layout workspace-panels"
+        onTouchStart={event => {
+          const touch = event.touches[0];
+          if (touch) mobileTouchStartRef.current = { x: touch.clientX, y: touch.clientY };
+        }}
+        onTouchEnd={event => {
+          const start = mobileTouchStartRef.current;
+          mobileTouchStartRef.current = null;
+          const touch = event.changedTouches[0];
+          if (!start || !touch || window.innerWidth > 760) return;
+          const dx = touch.clientX - start.x;
+          const dy = touch.clientY - start.y;
+          if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+          if (mobileDrawer === "mixer" && dx < -42) { setMobileDrawer(null); return; }
+          if (mobileDrawer === "playlist" && dx > 42) { setMobileDrawer(null); return; }
+          if (mobileDrawer === "controls") return;
+          // Edge zones are deliberately generous for touchscreens and gesture navigation.
+          if (start.x < 96 && dx > 42) setMobileDrawer("mixer");
+          else if (start.x > window.innerWidth - 96 && dx < -42) setMobileDrawer("playlist");
+        }}>
+
+      <section className="lyrics-workspace">
+        <div className="lyrics-head">
+          <div><div className="kicker">EMBEDDED MIDI LYRICS</div><h2>Live lyrics</h2></div>
+          <div className={`lyrics-live-state ${lyrics.playing ? "is-playing" : ""}`}><i/>{lyrics.playing ? "PLAYING" : "STANDBY"}</div>
+        </div>
+        <div className="collapse-body"><div className="lyrics-screen">
+          <div className="lyrics-font-controls" aria-label="Lyrics font size">
+            <button data-icon-only type="button" aria-label="Decrease lyrics font size" onClick={() => setLyricsFontSize(size => Math.max(20, size - 2))}><Icon name="minus" /></button>
+            <button data-icon-only type="button" aria-label="Increase lyrics font size" onClick={() => setLyricsFontSize(size => Math.min(64, size + 2))}><Icon name="plus" /></button>
+          </div>
+          {lyrics.lyricsAvailable ? (
+            <>
+              <div className="lyrics-lines-viewport" ref={lyricsViewportRef} aria-live="off" style={{ fontSize: `${lyricsFontSize}px` }}>
+              {(() => {
+                const currentNumber = Math.max(1, lyrics.currentLineNumber || 1);
+                const currentLineFirst = currentNumber % 2 === 1;
+                const renderLine = (isCurrent: boolean) => {
+                  const line = isCurrent ? (lyrics.currentLine || "Get ready…") : (lyrics.nextLine || " ");
+                  if (!isCurrent) return <div className="lyrics-upcoming" key="upcoming-line">{line}</div>;
+                  const tokens = line.split(/(\s+)/);
+                  let wordIndex = 0;
+                  return <div className="lyrics-current" key="current-line">{tokens.map((token, tokenIndex) => {
+                    if (!token.trim()) return <span key={`space-${tokenIndex}`}>{token}</span>;
+                    const active = lyrics.currentWordIndex !== null && lyrics.currentWordIndex !== undefined && wordIndex === lyrics.currentWordIndex;
+                    const current = wordIndex++;
+                    return active ? <span key={`word-${current}`} className="word-highlight">{token}</span> : <span key={`word-${current}`}>{token}</span>;
+                  })}</div>;
+                };
+                return <>{currentLineFirst ? <>{renderLine(true)}{renderLine(false)}</> : <>{renderLine(false)}{renderLine(true)}</>}</>;
+              })()}
+              </div>
+              <div className="lyrics-countdown">
+                {lyrics.nextHighlightSeconds !== null && lyrics.nextHighlightSeconds >= 5
+                  ? `NEXT ${lyrics.nextHighlightKind || "LYRIC"} IN ${String(Math.floor(Math.ceil(lyrics.nextHighlightSeconds) / 60)).padStart(2, "0")}:${String(Math.ceil(lyrics.nextHighlightSeconds) % 60).padStart(2, "0")}`
+                  : " "}
+              </div>
+              <div className="lyrics-progress"><span ref={lyricsProgressRef} style={{ transform: `scaleX(${progress / 100})` }}/></div>
+            </>
+          ) : (
+            <div className="lyrics-empty">{songKey ? "No embedded MIDI lyrics found in this song." : "Load a MIDI file containing embedded lyrics."}</div>
+          )}
+        </div>
+</div>
+      </section>
+
+      <section ref={playlistSectionRef} className={`playlist-panel collapsible-panel mobile-drawer-panel ${drawerClass("playlist")}`} inert={closingDrawer === "playlist"}>
+        <div className="section-title-row">
+          <button data-icon-only className="mobile-panel-close" onClick={() => setMobileDrawer(null)} aria-label="Close playlist"><Icon name="x" /></button>
+          <div className="playlist-heading"><div className="kicker">QUEUE & COLLECTIONS</div><h2>Playlist</h2><div className="playlist-duration-total">{playlistSongs.length} SONGS · TOTAL {formatSongDuration(playlistSongs.reduce((sum, path) => sum + (playlistDurations[path] ?? 0), 0))}</div></div>
+          <div className="playlist-actions">
+            <select value={selectedPlaylist} onChange={e => setSelectedPlaylist(e.target.value ? Number(e.target.value) : "")}>
+              {playlists.length === 0 && <option value="">No playlists yet</option>}
+              {playlists.map(p => <option key={p.id} value={p.id}>{p.name} ({p.song_count})</option>)}
+            </select>
+            <button className="btn btn-primary" onClick={createPlaylist}><Icon name="plus" /> CREATE PLAYLIST</button>
+            <details className="playlist-tools-menu" ref={playlistToolsRef}>
+              <summary>PLAYLIST TOOLS <Icon name="chevron-down" /></summary>
+              <div className="playlist-tools-popover">
+                <button type="button" onClick={() => { closePlaylistTools(); void renameSelectedPlaylist(); }} disabled={selectedPlaylist === ""}><Icon name="pencil" /> RENAME SELECTED</button>
+                <button type="button" onClick={() => { closePlaylistTools(); void backupPlaylists(); }}><Icon name="download" /> BACKUP PLAYLISTS</button>
+                <button type="button" onClick={() => { closePlaylistTools(); void importPlaylists(); }}><Icon name="upload" /> IMPORT PLAYLISTS</button>
+                <div className="playlist-tools-divider" />
+                <button type="button" className="danger-action" onClick={() => { closePlaylistTools(); void deleteSelectedPlaylist(); }} disabled={selectedPlaylist === ""}><Icon name="trash-2" /> DELETE SELECTED</button>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div className="playlist-options-row">
+          <label className="playlist-autoplay-toggle"><input type="checkbox" checked={playlistAutoplay} disabled={selectedPlaylist === ""} onChange={e => { const enabled = e.target.checked; setPlaylistAutoplay(enabled); if (selectedPlaylist !== "") localStorage.setItem(`pixel-synth-playlist-autoplay-${selectedPlaylist}`, String(enabled)); }} /><span className="playlist-autoplay-switch" /><span>AUTOPLAY NEXT SONG</span></label>
+
+        </div>
+        <div ref={playlistListRef} className="playlist-track-list" onPointerMove={e => movePlaylistDragAt(e.clientY)} onPointerUp={() => void finishPlaylistDrag()} onPointerCancel={() => void finishPlaylistDrag()}>
+          {playlistSongs.map((path, index) => {
+            const song = songsByPath.get(path);
+            const title = song?.title || path.split(/[\\/]/).pop() || path;
+            const isCurrent = songKey === path;
+            const selected = selectedPlaylistSong === path;
+            return <div data-playlist-index={index} className={`playlist-track ${isCurrent ? (lyrics.playing ? "playlist-track-playing" : "playlist-track-loaded") : ""} ${draggingPlaylistIndex === index ? "playlist-track-dragging" : ""}`} key={path} onClick={() => setSelectedPlaylistSong(current => current === path ? null : path)} onPointerEnter={() => movePlaylistDrag(index)} onContextMenu={e => { e.preventDefault(); setSelectedPlaylistSong(path); setPlaylistContext({x:Math.min(e.clientX, window.innerWidth-230),y:Math.min(e.clientY, window.innerHeight-170),path}); }}>
+              {selected ? <button data-icon-only type="button" className="playlist-drag-handle" aria-label={`Drag ${title} to reorder`} onClick={e => e.stopPropagation()} onPointerDown={e => { beginPlaylistDrag(index, e); e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={e => movePlaylistDragAt(e.clientY)} onPointerUp={() => void finishPlaylistDrag()} onPointerCancel={() => void finishPlaylistDrag()}><Icon name="grip-vertical" /></button> : <span className="playlist-drag-handle" aria-hidden="true" />}
+              <span className="playlist-track-number">{String(index + 1).padStart(2, "0")}</span>
+              <PlaylistSongTitle title={title} expanded={selected} />
+              <span className="playlist-track-duration">{formatSongDuration(playlistDurations[path] ?? 0)}</span>
+              {selected && <div className="playlist-track-controls" onClick={e => e.stopPropagation()}>
+                <button data-icon-only className="btn btn-small song-play-btn playlist-play-icon" aria-label={`Play ${title}`} onClick={() => void playSongFromCollection(path)}><Icon name="play" /></button>
+                <button data-icon-only className="btn btn-small playlist-load-icon" aria-label={`Load ${title}`} onClick={() => void loadSongWithPlaybackGuard(path)}><Icon name="arrow-down" /></button>
+                <button data-icon-only type="button" className="btn btn-small playlist-more-btn" aria-label={`More actions for ${title}`} onPointerDown={e => e.stopPropagation()} onClick={e => { e.preventDefault(); e.stopPropagation(); const r=e.currentTarget.getBoundingClientRect(); setPlaylistContext({x:Math.max(8,Math.min(r.right-230,window.innerWidth-238)),y:Math.max(8,Math.min(r.bottom,window.innerHeight-170)),path}); }}><Icon name="ellipsis" /></button>
+              </div>}
+            </div>;
+          })}
+          {playlistSongs.length === 0 && <div className="library-empty">Choose or create a playlist, then add songs using + LIST in your song library.</div>}
+        </div>
+      </section>
+      </div>
+
+      <section id="app-mixer" ref={mixerSectionRef} className={`mixer-section mobile-drawer-panel ${drawerClass("mixer")}`}>
+        <div className="section-title-row mixer-section-toolbar"><button data-icon-only className="mobile-panel-close" onClick={() => setMobileDrawer(null)} aria-label="Close mixer"><Icon name="x" /></button>
+          <h2 className="mixer-panel-title">MIXER</h2>
+          <div className="mixer-meta"><label className={`monitor-mode-toggle ${monitorModeEnabled ? "is-active" : ""}`} title={monitorModeEnabled ? "Independent Monitor mix: channel MON OUT sends and Monitor metronome are active" : "Monitor mirrors the Main output mix"}><input type="checkbox" checked={monitorModeEnabled} onChange={e => setMonitorModeEnabled(e.target.checked)} /><span className="monitor-mode-indicator"/><b>MONITOR MODE</b><small>{monitorModeEnabled ? "ON" : "MAIN MIX"}</small></label><button type="button" className="quick-mute-toggle" title="Mute all channels except percussion and bass. Keep MIDI channel 2 when bass is undetected." disabled={busy} onClick={applyQuickMute}><Icon name="volume-x" /> QUICK MUTE</button><button type="button" className="unmute-all-toggle" onClick={unmuteAllChannels}><Icon name="volume-2" /> UNMUTE ALL</button></div>
+        </div>
+        <div className="collapse-body">
+          <div className="mixer-output-faders" aria-label="Main and Monitor output levels">
+            <details className="mixer-output-collapse">
+              <summary><span>MAIN OUTPUT</span><b>{mainOutputPercent}%</b></summary>
+              <label className="mixer-output-fader"><GuardedRange aria-label="Main output level percentage" min="0" max="100" step="1" value={mainOutputPercent} onValueChange={value => setMainOutputPercent(value)} /></label>
+            </details>
+            <details className="mixer-output-collapse monitor">
+              <summary><span>MONITOR OUTPUT</span><b>{monitorOutputPercent}%</b></summary>
+              <label className="mixer-output-fader monitor"><GuardedRange aria-label="Monitor output level percentage" min="0" max="100" step="1" value={monitorOutputPercent} onValueChange={value => setMonitorOutputPercent(value)} /></label>
+            </details>
+          </div>
+          <div className="mobile-channel-selector" aria-label="Select mixer channel">
+            {channels.map((channel, index) => {
+              const instrument = lyrics.channelInstruments[index] || channelName(index);
+              const isSoloDimmed = soloCount > 0 && !channel.solo;
+              return <div key={`mobile-channel-${channel.channel}`} className="channel-tile-wrap">
+                <button type="button" className={`channel-tile ${selectedMobileMixerChannel === channel.channel ? "is-selected" : ""} ${channel.muted || isSoloDimmed ? "is-muted" : ""} ${channel.solo ? "is-solo" : ""}`} onClick={() => setSelectedMobileMixerChannel(current => !androidLandscape && current === channel.channel ? null : channel.channel)} aria-pressed={selectedMobileMixerChannel === channel.channel}>
+                  <span className="channel-tile-top"><b>{String(index + 1).padStart(2, "0")}</b><MidiOutIndicator channel={index} /><i className="channel-tile-led" /></span>
+                  <span className="channel-tile-name">{instrument}</span>
+                  <span className="channel-tile-meter"><i className="channel-tile-meter-fill" data-meter-channel={index} /></span>
+                  <span className="channel-tile-state">{channel.muted ? "MUTED" : channel.solo ? "SOLO" : "ACTIVE"}</span>
+                </button>
+                <div className="channel-tile-actions" aria-label={`Channel ${index + 1} mute and solo controls`}>
+                  <button type="button" aria-label={`Channel ${index + 1} ${channel.muted ? "unmute" : "mute"}`} aria-pressed={channel.muted} className={channel.muted ? "tile-toggle tile-mute is-active" : "tile-toggle tile-mute"} onClick={() => updateChannel(index, { muted: !channel.muted })}>M</button>
+                  <button type="button" aria-label={`Channel ${index + 1} ${channel.solo ? "disable solo" : "solo"}`} aria-pressed={channel.solo} className={channel.solo ? "tile-toggle tile-solo is-active" : "tile-toggle tile-solo"} onClick={() => updateChannel(index, { solo: !channel.solo })}>S</button>
+                </div>
+              </div>;
+            })}
+          </div>
+          <div className={`mobile-mixer-editor ${selectedMobileMixerChannel !== null ? "is-open" : "is-closed"}`} aria-hidden={selectedMobileMixerChannel === null}>
+          {selectedMobileMixerChannel !== null && <>
+          <div className="mixer-scroll"><div className="channel-bank">
+            {channels.map((channel, index) => {
+              if (channel.channel !== selectedMobileMixerChannel) return null;
+              const forcedOutput = info.midi_loaded && forceMidiOut?.enabled
+                ? detectedPercussionChannels[index] ? forceMidiOut.percussionOutput
+                  : detectedBassChannels[index] ? forceMidiOut.bassOutput : null
+                : null;
+              const autoPercussion = info.midi_loaded ? detectedPercussionChannels[index] : index === 9;
+              const usesPercussionDefault = (percussionModes[index] ?? autoPercussion) &&
+                (index === 9 || (index === 10 && detectedPercussionChannels[index]));
+              const defaultSoundfont = (usesPercussionDefault ? percussionSoundfont : undefined) ?? enabledSoundfonts[0];
+              const isSoloDimmed = soloCount > 0 && !channel.solo;
+              return (
+                <article
+                  className={`channel-strip ${channel.muted || isSoloDimmed ? "strip-muted" : ""} ${channel.solo ? "strip-solo" : ""} mobile-channel-active`}
+                  key={channel.channel}
+                  onTouchStart={e => { const t = e.touches[0]; mobileStripTouchStartRef.current = { x: t.clientX, y: t.clientY }; }}
+                  onTouchEnd={e => { const start = mobileStripTouchStartRef.current; mobileStripTouchStartRef.current = null; if (androidLandscape || !start) return; const t = e.changedTouches[0]; const dy = t.clientY - start.y; const dx = t.clientX - start.x; if (dy > 65 && Math.abs(dy) > Math.abs(dx) * 1.25) setSelectedMobileMixerChannel(null); }}
+                >
+                  <div className="strip-top"><span className="channel-number">{String(index + 1).padStart(2, "0")}</span>{channel.muted ? <span className="muted-state-label">MUTED</span> : <span className="midi-led"/>}<MidiOutIndicator channel={index} /></div>
+                  <div className="channel-name channel-program-select" title={instrumentOverrides[index]?.enabled ? GM_PROGRAMS[instrumentOverrides[index].program] : `AUTO - ${lyrics.channelInstruments[index] || channelName(index)}`}>
+                    <select
+                      aria-label={`Channel ${index + 1} program`}
+                      value={instrumentOverrides[index]?.enabled ? String(instrumentOverrides[index].program) : "auto"}
+                      onChange={e => e.target.value === "auto"
+                        ? void updateChannelInstrumentOverride(index, false, instrumentOverrides[index]?.program ?? 0)
+                        : void updateChannelInstrumentOverride(index, true, Number(e.target.value))}
+                    >
+                      <option value="auto">AUTO - {lyrics.channelInstruments[index] || channelName(index)}</option>
+                      {availableSoundFontPrograms.filter(({ program }) => Number.isInteger(program) && program >= 0 && program <= 127).map(({ name, program }) => <option key={program} value={program}>{name}</option>)}
+                    </select>
+                  </div>
+                  <div className="channel-sf-row">
+                    <select aria-label={`Channel ${index + 1} SoundFont`} value={channelSoundfonts[index] ?? PRIORITY_DEFAULT} onChange={e => void updateChannelSoundfont(index, e.target.value)}>
+                      <option value={PRIORITY_DEFAULT}>{defaultSoundfont ? `DEFAULT · ${defaultSoundfont.path.split(/[\\/]/).pop()}` : "DEFAULT · NO SOUNDFONT ENABLED"}</option>
+                      {soundfonts.map(sf => <option key={sf.path} value={sf.path} disabled={sf.id === null}>P{sf.priority} · {sf.path.split(/[\\/]/).pop()}{sf.id === null ? " (OFF)" : ""}</option>)}
+                    </select>
+                    <small className={`channel-sf-status ${channelSoundfontStatus[index].includes("FAILED") ? "is-error" : channelSoundfontStatus[index].includes("APPLYING") ? "is-pending" : channelSoundfontStatus[index].includes("UNAVAILABLE") ? "is-warning" : "is-ready"}`}>{channelSoundfontStatus[index]}</small>
+                  </div>
+                  <div className="channel-mode-row">
+                    <label htmlFor={`mode-${index}`} className="mobile-hide-control-label">CHANNEL MODE</label>
+                    <select id={`mode-${index}`} aria-label={`Channel ${index + 1} mode`} value={percussionModes[index] === null ? "auto" : percussionModes[index] ? "percussion" : "melodic"} onChange={e => void updateChannelPercussionMode(index, e.target.value)}>
+                      <option value="auto">AUTO{detectedPercussionChannels[index] ? " · PERCUSSION" : ""}</option>
+                      <option value="melodic">MELODIC</option>
+                      <option value="percussion">PERCUSSION</option>
+                    </select>
+                  </div>
+                  <div className="external-midi-row">
+                    <label htmlFor={`midi-out-${index}`} className="mobile-hide-control-label">MIDI OUTPUT</label>
+                    {forcedOutput ? <button type="button" id={`midi-out-${index}`} className="btn forced-midi-route"
+                      disabled={forceMidiOutBusy}
+                      onClick={() => void promptDisableForceMidiOut()}>
+                      {midiOutputDevices.find(device => device.id === forcedOutput)?.name ?? "Saved port unavailable"} (Forced)
+                    </button> : <select id={`midi-out-${index}`} aria-label={`Channel ${index + 1} external MIDI output`} disabled={!info.initialized || !info.midi_loaded} value={channel.externalMidiOutput ?? ""} onChange={e => updateChannel(index, { externalMidiOutput: e.target.value || null })}>
+                      <option value="">INTERNAL · FLUIDSYNTH</option>
+                      {channel.externalMidiOutput && !midiOutputDevices.some(device => device.id === channel.externalMidiOutput) &&
+                        <option value={channel.externalMidiOutput} disabled>Internal · Saved port unavailable</option>}
+                      {midiOutputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
+                    </select>}
+                  </div>
+                  <div className="meter-volume-row">
+                    <div className="meter-area" aria-label={`Channel ${index + 1} live audio peak meter`}>
+                      <div className="meter-scale"><i/><i/><i/><i/><i/></div>
+                      <div className="meter-track"><div className={`meter-fill ${channel.muted ? "meter-fill-muted" : ""}`} data-meter-channel={index}/></div>
+                    </div>
+                    <div className="fader-group mobile-fader-row">
+                      <label htmlFor={`vol-${index}`}>VOLUME <b>{channel.volume}</b></label>
+                      <div className="fader-well"><GuardedRange id={`vol-${index}`} aria-label={`${channelName(index)} volume`} min="0" max="127" value={channel.volume} style={{ "--range-progress": `${(channel.volume / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { volume: value })} /></div>
+                    </div>
+                  </div>
+                  <div className="mobile-volume-control" aria-label={`Channel ${index + 1} volume control`}>
+                    <label htmlFor={`mobile-vol-${index}`}>VOLUME <b>{channel.volume}</b></label>
+                    <GuardedRange id={`mobile-vol-${index}`} aria-label={`${channelName(index)} volume`} min="0" max="127" value={channel.volume} style={{ "--range-progress": `${(channel.volume / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { volume: value })} />
+                  </div>
+                  <div className="pan-group mobile-fader-row"><label htmlFor={`pan-${index}`}>PAN <b>{channel.pan === 64 ? "C" : channel.pan < 64 ? `L${64-channel.pan}` : `R${channel.pan-64}`}</b></label><GuardedRange id={`pan-${index}`} min="0" max="127" value={channel.pan} style={{ "--range-progress": `${(channel.pan / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { pan: value })} /><div className="pan-ends"><span>L</span><span>R</span></div></div>
+                  <div className="reverb-send-group mobile-fader-row"><label htmlFor={`reverb-${index}`}>REVERB <b>{channel.reverbDepth}%</b></label><GuardedRange id={`reverb-${index}`} aria-label={`${channelName(index)} reverb depth`} min="0" max="100" step="1" value={channel.reverbDepth} style={{ "--range-progress": `${channel.reverbDepth}%` } as CSSProperties} onValueChange={value => updateChannel(index, { reverbDepth: value })} /><div className="reverb-send-note">CHANNEL REVERB SEND</div></div>
+                  <div className="monitor-send-group mobile-fader-row"><label htmlFor={`monitor-send-${index}`}>MON OUT <b>{channel.monitorSend}%</b></label><GuardedRange id={`monitor-send-${index}`} aria-label={`${channelName(index)} monitor send`} min="0" max="100" step="1" value={channel.monitorSend} style={{ "--range-progress": `${channel.monitorSend}%` } as CSSProperties} onValueChange={value => updateChannel(index, { monitorSend: value })} /><div className="monitor-send-note">HEADPHONES · LIVE SEND</div></div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+          </>}
+          </div>
+        </div>
+      </section>
+
+      <footer className="playback-dock player-transport" aria-label="Playback controls">
+        <div className="dock-transport">
+          <button data-icon-only type="button" className="play-btn" aria-label="Play" disabled={busy || !info.midi_loaded || lyrics.playing} title="Play (Ctrl+Space)" onClick={() => void togglePlayback()}><Icon name="play" /></button>
+          <button data-icon-only type="button" className="stop-btn" aria-label="Stop" disabled={busy || !info.midi_loaded || !lyrics.playing} title="Stop (Ctrl+Space)" onClick={() => void togglePlayback()}><Icon name="square" /></button>
+          <button data-icon-only type="button" className="next-btn" aria-label="Next song" disabled={busy || advancing || !nextSong} onClick={() => void advanceSong(true)}><Icon name="skip-forward" /></button>
+        </div>
+        <button type="button" className="panic-button dock-panic-button" onClick={() => void panicMidi()} title="Panic MIDI ? Ctrl+P">Panic</button>
+        <div className="dock-chord-display">
+          <small>Chord</small>
+          <strong>{currentChord ? chordNameAt(currentChord) : "?"}</strong>
+          <div className="dock-chord-history">{recentChords.map((cue, index) => <span key={`${cue.tick}-${index}`} className={index === recentChords.length - 1 ? "is-current" : ""}>{chordNameAt(cue)}</span>)}</div>
+        </div>
+        <div className="dock-stepper dock-tempo-stepper"><small>TEMPO (BPM)</small>{tempoStepper}</div>
+        <div className="dock-metronome-control">
+          <button className={`metronome-toggle ${metronomeEnabled ? "is-active" : ""}`} disabled={!info.midi_loaded || !monitorDeviceId} aria-label="Metronome" aria-pressed={metronomeEnabled} title={monitorDeviceId ? "Monitor-only metronome · follows the MIDI song tempo" : "Select a Monitor output in Preferences first"} onClick={() => setMetronomeEnabled(value => !value)}><Icon name="music" className="metronome-icon" /><span className="metronome-label">METRONOME</span><small>{metronomeEnabled ? "ON" : "OFF"}</small></button>
+          <label className="metronome-volume-control"><span>CLICK <b>{metronomeVolume}%</b></span><GuardedRange min="0" max="100" step="1" value={metronomeVolume} disabled={!metronomeEnabled} onValueChange={value => setMetronomeVolume(value)} /></label>
+        </div>
+        <div className="dock-stepper dock-transpose-stepper"><small>KEY</small>{transposeStepper}</div>
+        <div className="landscape-dock-sliders">{bottomDockSliders}</div>
+        {!window.GNSynthAndroid && <span className="desktop-dock-status system-message-text" role="status" title={engineError || message}>{engineError || message}</span>}
+      </footer>
+      {toastMessages.length > 0 && <div className="app-toast-stack" aria-live="polite" aria-relevant="additions text">{toastMessages.map(toast => <div key={toast.id} className={`app-toast ${/failed|could not|error|no \.mid|no loaded|contains bank|not found|not available|unavailable|cannot change|program change failed/i.test(toast.text) ? "app-toast-error" : ""}`} role="status">{busy && /opening|scanning/i.test(toast.text) && <span className="app-toast-spinner"/>}{toast.text}</div>)}</div>}
+      <div className={`queue-modal-overlay ${queueOpen ? "is-open" : ""}`} aria-hidden={!queueOpen} onPointerDown={e => { if (e.target === e.currentTarget) setQueueOpen(false); }}>
+        <section className="queue-modal" role="dialog" aria-modal="true" aria-label="Song queue">
+          <header className="queue-modal-header"><div><h2>Queue <span>{songQueue.length}</span></h2></div><button data-icon-only type="button" className="queue-close" aria-label="Close queue" onClick={() => setQueueOpen(false)}><Icon name="x" /></button></header>
+          <div className="queue-modal-note">Queued songs play before your saved playlist. Queue clears as songs are played.</div>
+          <div ref={queueListRef} className="queue-track-list" onPointerMove={e => moveQueueDragAt(e.clientY)} onPointerUp={finishQueueDrag} onPointerCancel={finishQueueDrag}>
+            {songQueue.map((path, index) => {
+              const song = songsByPath.get(path);
+              const title = song?.title || path.split(/[\\/]/).pop() || path;
+              return <div className={`queue-track ${draggingQueueIndex === index ? "is-dragging" : ""}`} key={`${path}-${index}`}>
+                <button data-icon-only type="button" className="queue-drag-handle" aria-label={`Drag ${title}`} onPointerDown={e => beginQueueDrag(index, e)} onPointerMove={e => moveQueueDragAt(e.clientY)} onPointerUp={finishQueueDrag}><Icon name="grip-vertical" /></button>
+                <span className="queue-track-number">{String(index + 1).padStart(2,"0")}</span>
+                <span className="queue-track-title" title={title}>{title}</span>
+                <button data-icon-only type="button" className="queue-remove" aria-label={`Remove ${title} from queue`} onClick={() => setSongQueue(current => current.filter((_, i) => i !== index))}><Icon name="x" /></button>
+              </div>;
+            })}
+            {songQueue.length === 0 && <div className="queue-empty">Your temporary queue is empty.</div>}
+          </div>
+          <footer className="queue-modal-footer"><button type="button" className="queue-clear" disabled={songQueue.length === 0} onClick={() => setSongQueue([])}><Icon name="trash-2" /> CLEAR QUEUE</button><button type="button" className="queue-done" onClick={() => setQueueOpen(false)}><Icon name="check" /> DONE</button></footer>
+        </section>
+      </div>
+
+      <button className={`mobile-drawer-scrim ${mobileDrawer ? "is-visible" : ""}`} data-drawer={mobileDrawer ?? undefined} aria-label="Close menu" aria-hidden={!mobileDrawer} tabIndex={mobileDrawer ? 0 : -1} onClick={() => setMobileDrawer(null)} />
+      <section className={`mobile-controls-panel ${mobileDrawer === "controls" ? "mobile-drawer-visible" : ""}`} aria-labelledby="player-controls-title" inert={mobileDrawer !== "controls"}>
+        <header className="mobile-panel-heading">
+          <h2 id="player-controls-title">Player Controls</h2>
+          <div className="player-control-header-actions">
+            <button data-icon-only type="button" className="btn" aria-label="Open Preferences" onClick={() => { setMobileDrawer(null); setPreferencesOpen(true); }}><Icon name="settings" /></button>
+            <button data-icon-only type="button" className="btn" aria-label="Close controls" onClick={() => setMobileDrawer(null)}><Icon name="x" /></button>
+          </div>
+        </header>
+        <div className="player-control-groups">
+          <section className="player-control-group" aria-labelledby="player-control-playback">
+            <h3 id="player-control-playback">Playback</h3>
+            <label className="mobile-control-slider" style={{ "--control-progress": `${Math.min(100, (lyrics.currentSeconds / seekMax) * 100)}%` } as CSSProperties}>Position {playbackTime}{playbackPosition}</label>
+            <div className="player-control-steppers">
+              <div className="player-control-stepper" role="group" aria-label="Tempo"><span>Tempo <small>BPM</small></span>{tempoStepper}</div>
+              <div className="player-control-stepper" role="group" aria-label="Key"><span>Key</span>{transposeStepper}</div>
+            </div>
+          </section>
+          <section className="player-control-group" aria-labelledby="player-control-audio">
+            <h3 id="player-control-audio">Audio</h3>
+            <label className="mobile-control-slider" style={{ "--control-progress": `${masterVolume / 3}%` } as CSSProperties}>Master volume <b>{masterVolume}%</b>{masterVolumeSlider}</label>
+            <label className="mobile-control-slider" style={{ "--control-progress": `${((outputGainDb + 12) / 24) * 100}%` } as CSSProperties}>Output gain {outputGainReadout}{outputGainSlider}</label>
+          </section>
+          <section className="player-control-group" aria-labelledby="player-control-metronome">
+            <div className="player-control-metronome-heading">
+              <div>
+                <h3 id="player-control-metronome">Metronome</h3>
+                {!monitorDeviceId && <small>Select a Monitor output in Preferences.</small>}
+              </div>
+              <button type="button" className={`metronome-toggle ${metronomeEnabled ? "is-active" : ""}`} aria-label="Metronome" aria-pressed={metronomeEnabled} disabled={!info.midi_loaded || !monitorDeviceId} onClick={() => setMetronomeEnabled(value => !value)}><Icon name="music" /> {metronomeEnabled ? "On" : "Off"}</button>
+            </div>
+            <label className="mobile-control-slider" style={{ "--control-progress": `${metronomeVolume}%` } as CSSProperties}>Click volume <b>{metronomeVolume}%</b><GuardedRange min="0" max="100" value={metronomeVolume} disabled={!metronomeEnabled} onValueChange={value => setMetronomeVolume(value)} /></label>
+          </section>
+        </div>
+      </section>
+      {window.GNSynthAndroid && <footer className="status-console" role="status" aria-live="polite">
+        <div className="system-brand-lockup"><img className="brand-mark app-logo" src={logo} alt="" /><strong>GNSynth</strong></div>
+        <div className="system-message-area">
+          <span className="system-message-text" title={engineError || message}>{engineError || message}</span>
+          {bottomDockSliders}
+        </div>
+      </footer>}
+      {playlistContext && <>
+        <div className="playlist-context-dismiss" onClick={() => setPlaylistContext(null)} onContextMenu={e => {e.preventDefault();setPlaylistContext(null);}} />
+        <div className="playlist-context-menu" style={{left:playlistContext.x,top:playlistContext.y}} role="menu">
+          <button role="menuitem" onClick={() => { const path=playlistContext.path; setPlaylistContext(null); void removeFromPlaylist(path); }}>Remove from this playlist</button>
+          <div className="playlist-context-label">MOVE TO PLAYLIST</div>
+          {playlists.filter(item => item.id !== selectedPlaylist).map(item => <button role="menuitem" key={item.id} onClick={() => { const path=playlistContext.path; setPlaylistContext(null); void moveSongToPlaylist(path,item.id); }}>{item.name}</button>)}
+          {playlists.length < 2 && <small>Create another playlist to move songs between playlists.</small>}
+        </div>
+      </>}
+      {alphaDiagnosticsNoticePending && !startupLoading && <AlphaDiagnosticsNotice onChoose={chooseAlphaDiagnostics} />}
+      {preferencesQr && <PreferencesQrDialog qr={preferencesQr} onClose={() => setPreferencesQr(null)} />}
+      {confirmDialog && <div className="confirm-overlay" role="presentation">
+        <section className="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+          <div className="confirm-dialog-kicker">PLEASE CONFIRM</div><h2 id="confirm-title">{confirmDialog.title}</h2><p>{confirmDialog.message}</p>
+          <div className="confirm-dialog-actions"><button className="btn" onClick={() => setConfirmDialog(null)}>CANCEL</button><button className="btn btn-danger" onClick={async () => { const action=confirmDialog.action; setConfirmDialog(null); try { await action(); } catch (error) { setMessage(`Action failed: ${String(error)}`); } }}>{confirmDialog.confirmLabel || "CONFIRM"}</button></div>
+        </section>
+      </div>}
+    </main>
+  );
+}
