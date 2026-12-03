@@ -29,6 +29,17 @@ require(alphaRegion == "US" || alphaRegion == "EU") {
 android {
     compileSdk = 37
     namespace = "com.pixelprints.gnsynth"
+    // Use the same NDK for packaging and stripping as the Tauri native build.
+    providers.environmentVariable("NDK_HOME").orNull?.let { directory ->
+        val metadata = file("$directory/source.properties")
+        if (metadata.isFile) {
+            val ndkProperties = Properties().apply { metadata.inputStream().use { load(it) } }
+            ndkProperties.getProperty("Pkg.Revision")?.let { revision ->
+                ndkPath = directory
+                ndkVersion = revision
+            }
+        }
+    }
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.pixelprints.gnsynth"
@@ -45,12 +56,6 @@ android {
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false
-            packaging {
-                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
-                jniLibs.keepDebugSymbols.add("*/armeabi-v7a/*.so")
-                jniLibs.keepDebugSymbols.add("*/x86/*.so")
-                jniLibs.keepDebugSymbols.add("*/x86_64/*.so")
-            }
         }
         getByName("release") {
             optimization {

@@ -25,7 +25,13 @@ import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
@@ -86,6 +92,8 @@ class MainActivity : TauriActivity() {
     }
   }
   private val pickerExecutor = Executors.newSingleThreadExecutor()
+  private val starterLibraryExecutor = Executors.newSingleThreadExecutor()
+  private val starterLibraryDownload = AtomicReference<AtomicBoolean?>()
   private val displayPreferences by lazy { getSharedPreferences("display", Context.MODE_PRIVATE) }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -285,14 +293,33 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
-    fun prepareStarterLibrary(callbackId: String) {
-      pickerExecutor.execute {
+    fun getStarterLibrary(callbackId: String) {
+      sendPickerResult(callbackId, starterLibraryFile().takeIf { it.isFile }?.absolutePath, null)
+    }
+
+    @JavascriptInterface
+    fun downloadStarterLibrary(callbackId: String) {
+      val cancelled = AtomicBoolean()
+      if (!starterLibraryDownload.compareAndSet(null, cancelled)) {
+        sendPickerResult(callbackId, null, "The starter library is already downloading.")
+        return
+      }
+      starterLibraryExecutor.execute {
         try {
-          sendPickerResult(callbackId, copyStarterLibrary(), null)
+          val archive = downloadStarterArchive(cancelled)
+          starterLibraryDownload.set(null)
+          sendPickerResult(callbackId, archive?.absolutePath, null)
         } catch (error: Exception) {
-          sendPickerResult(callbackId, null, error.message ?: "Could not copy the bundled MIDI library.")
+          starterLibraryDownload.set(null)
+          sendPickerResult(callbackId, null, if (cancelled.get()) null else
+            error.message ?: "Could not download the starter library.")
         }
       }
+    }
+
+    @JavascriptInterface
+    fun cancelStarterLibraryDownload() {
+      starterLibraryDownload.get()?.set(true)
     }
 
     @JavascriptInterface
@@ -493,26 +520,63 @@ class MainActivity : TauriActivity() {
     return copied
   }
 
-  private fun copyStarterLibrary(): String = synchronized(MainActivity::class.java) {
-    val directory = File(filesDir, "GNSynth/Bundled MIDI")
-    val archive = File(directory, "starter-library.zip")
-    if (!archive.isFile) {
-      if (!directory.isDirectory && !directory.mkdirs()) {
-        throw IOException("Could not create the bundled MIDI library folder.")
-      }
-      val pending = File(directory, "starter-library.zip.part")
-      try {
-        assets.open("midi/starter-library.zip").use { source ->
-          pending.outputStream().buffered().use { output -> source.copyTo(output, 128 * 1024) }
-        }
-        if (!pending.renameTo(archive)) {
-          throw IOException("Could not save the bundled MIDI library.")
-        }
-      } finally {
-        pending.delete()
-      }
+  private fun starterLibraryFile() = File(filesDir, "GNSynth/Bundled MIDI/starter-library.zip")
+
+  private fun downloadStarterArchive(cancelled: AtomicBoolean): File? = synchronized(MainActivity::class.java) {
+    if (cancelled.get()) return@synchronized null
+    val archive = starterLibraryFile()
+    if (archive.isFile) return@synchronized archive
+    val directory = archive.parentFile ?: throw IOException("Starter library folder is unavailable.")
+    if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+      throw IOException("Could not create the starter library folder.")
     }
-    archive.absolutePath
+    val pending = File(directory, "starter-library.zip.part")
+    pending.delete()
+    val expectedBytes = 503_565_543L
+    if (directory.usableSpace < expectedBytes) throw IOException("Free at least 504 MB to download the starter library.")
+    val expectedHash = "8bb03c3316e6a134645940a46884fbc1a9cceb1c59f6d900f096172369e67a7a"
+    val url = URL("https://github.com/gnomera40/GNSynth/releases/download/starter-library-v1/starter-library.zip")
+    val connection = url.openConnection() as HttpsURLConnection
+    connection.connectTimeout = 15_000
+    connection.readTimeout = 15_000
+    try {
+      if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+        throw IOException("GitHub could not serve the starter library. Try again later.")
+      }
+      val digest = MessageDigest.getInstance("SHA-256")
+      var total = 0L
+      var lastPercent = 0
+      connection.inputStream.use { source ->
+        pending.outputStream().use { output ->
+          val buffer = ByteArray(128 * 1024)
+          while (!cancelled.get()) {
+            val count = source.read(buffer)
+            if (count < 0) break
+            total += count
+            if (total > expectedBytes) throw IOException("The starter library download is larger than expected.")
+            digest.update(buffer, 0, count)
+            output.write(buffer, 0, count)
+            val percent = (total * 100 / expectedBytes).toInt()
+            if (percent != lastPercent) {
+              lastPercent = percent
+              runOnUiThread {
+                pickerWebView?.evaluateJavascript("window.__gnsynthStarterLibraryProgress?.($percent)", null)
+              }
+            }
+          }
+        }
+      }
+      if (cancelled.get()) return@synchronized null
+      val hash = digest.digest().joinToString("") { "%02x".format(it) }
+      if (total != expectedBytes || hash != expectedHash) {
+        throw IOException("The starter library download could not be verified. Try again.")
+      }
+      if (!pending.renameTo(archive)) throw IOException("Could not save the starter library.")
+      archive
+    } finally {
+      connection.disconnect()
+      pending.delete()
+    }
   }
 
   private fun copyMidiZip(uri: Uri): String {
@@ -596,6 +660,8 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    starterLibraryDownload.get()?.set(true)
+    starterLibraryExecutor.shutdown()
     pickerExecutor.shutdown()
     super.onDestroy()
   }

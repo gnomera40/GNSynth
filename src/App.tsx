@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type CSSProperties, type ComponentPropsWithoutRef } from "react";
+import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type CSSProperties, type ComponentPropsWithoutRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
@@ -6,7 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import Icon from "./Icon";
 import { checkAndroidUpdate } from "./androidUpdates";
-const logo = new URL("../logo.png", import.meta.url).href;
+const logo = new URL("./assets/logo.webp", import.meta.url).href;
 const fullscreenPreferenceKey = "pixel-synth-fullscreen";
 
 function useTitleOverflow<ElementType extends HTMLElement>(title: string, mediaQuery?: string) {
@@ -140,7 +140,7 @@ function transposedNote(tonic: number, transpose: number) {
 
 type AndroidPickerResult = { id: string; path: string | null; error: string | null };
 type AndroidPickerMethod = "pickMidiFolder" | "pickMidiZip" | "pickSoundFont";
-type AndroidRequestMethod = AndroidPickerMethod | "requestLocalNetworkAccess" | "prepareStarterLibrary" | "getSharedMidiFolder" | "requestMidiStorage" | "pickSharedMidiFiles";
+type AndroidRequestMethod = AndroidPickerMethod | "requestLocalNetworkAccess" | "getStarterLibrary" | "downloadStarterLibrary" | "getSharedMidiFolder" | "requestMidiStorage" | "pickSharedMidiFiles";
 type AndroidVirtualMidiBridge = {
 };
 type AndroidDisplayBridge = {
@@ -168,8 +168,11 @@ type AndroidAlphaDiagnosticsBridge = {
 
 declare global {
   interface Window {
-    GNSynthAndroid?: Record<AndroidRequestMethod, (callbackId: string) => void> & AndroidVirtualMidiBridge & AndroidDisplayBridge & AndroidAlphaDiagnosticsBridge;
+    GNSynthAndroid?: Record<AndroidRequestMethod, (callbackId: string) => void> & AndroidVirtualMidiBridge & AndroidDisplayBridge & AndroidAlphaDiagnosticsBridge & {
+      cancelStarterLibraryDownload: () => void;
+    };
     __gnsynthAndroidPickerResult?: (result: AndroidPickerResult) => void;
+    __gnsynthStarterLibraryProgress?: (percent: number) => void;
     __gnsynthHandleAndroidBack?: () => boolean;
   }
 }
@@ -206,7 +209,20 @@ function requestAndroidPicker(method: AndroidRequestMethod): Promise<string | nu
 }
 
 type EngineInfo = { initialized: boolean; soundfont_id: number | null; midi_loaded: boolean };
-type AudioOutputDevice = { id: string; name: string; isDefault: boolean; channels: number | null; sampleRate: number | null };
+type AudioRouting = { main: string; monitor: string };
+type AudioRenderProgress = [main: number, monitor: number | null] | null;
+
+function audioIsRendering(before: AudioRenderProgress, after: AudioRenderProgress) {
+  return before !== null && after !== null && after[0] > before[0] &&
+    (after[1] === null || (before[1] !== null && after[1] > before[1]));
+}
+
+async function confirmAudioRendering() {
+  const before = await invoke<AudioRenderProgress>("audio_render_progress");
+  await new Promise<void>(resolve => window.setTimeout(resolve, 1250));
+  return audioIsRendering(before, await invoke<AudioRenderProgress>("audio_render_progress"));
+}
+type AudioOutputDevice = { id: string; legacyId?: string; name: string; isDefault: boolean; channels: number | null; sampleRate: number | null };
 type MidiOutputDevice = { id: string; name: string };
 type OutputDelaySettings = { mainOutputDelayMs: number; monitorOutputDelayMs: number };
 type ForceMidiOut = { enabled: boolean; bassOutput: string; percussionOutput: string };
@@ -261,15 +277,6 @@ function PreferencesQrDialog({ qr, onClose }: { qr: PreferencesQr; onClose: () =
       <a href={qr.url} target="_blank" rel="noreferrer">{qr.url}</a>
     </section>
   </dialog>;
-}
-
-let starterLibraryStartup: Promise<void> | undefined;
-
-function initializeStarterLibrary(): Promise<void> {
-  return starterLibraryStartup ??= (async () => {
-    const archivePath = await requestAndroidPicker("prepareStarterLibrary");
-    if (archivePath) await invoke("index_starter_library", { archivePath });
-  })();
 }
 
 async function waitForBackend(): Promise<void> {
@@ -617,16 +624,6 @@ export default function App() {
   const [midiOutputLevelBusy, setMidiOutputLevelBusy] = useState(false);
   const [midiOutputLevelError, setMidiOutputLevelError] = useState("");
 
-  useEffect(() => {
-    let active = true;
-    invoke<boolean>("get_midi_output_level").then(enabled => {
-      if (active) setMidiOutputLevel(enabled);
-    }).catch(error => {
-      if (active) setMidiOutputLevelError(String(error));
-    });
-    return () => { active = false; };
-  }, []);
-
   async function updateMidiOutputLevel(enabled: boolean) {
     setMidiOutputLevelBusy(true);
     setMidiOutputLevelError("");
@@ -643,16 +640,6 @@ export default function App() {
   const [forceMidiOut, setForceMidiOut] = useState<ForceMidiOut | null>(null);
   const [forceMidiOutBusy, setForceMidiOutBusy] = useState(false);
   const [forceMidiOutError, setForceMidiOutError] = useState("");
-
-  useEffect(() => {
-    let active = true;
-    invoke<ForceMidiOut>("get_force_midi_out").then(settings => {
-      if (active) setForceMidiOut(settings);
-    }).catch(error => {
-      if (active) setForceMidiOutError(String(error));
-    });
-    return () => { active = false; };
-  }, []);
 
   async function promptDisableForceMidiOut() {
     try {
@@ -690,13 +677,6 @@ export default function App() {
   const [wifiMidiOutputs, setWifiMidiOutputs] = useState<WifiMidiSettings[]>([]);
   const [wifiMidiError, setWifiMidiError] = useState("");
   useEffect(() => {
-    let active = true;
-    void invoke<WifiMidiSettings[]>("get_wifi_midi_settings")
-      .then(outputs => { if (active) setWifiMidiOutputs(outputs); })
-      .catch(error => { if (active) setWifiMidiError(String(error)); });
-    return () => { active = false; };
-  }, []);
-  useEffect(() => {
     if (!window.GNSynthAndroid) return;
     let active = true;
     const timer = window.setInterval(() => {
@@ -716,6 +696,24 @@ export default function App() {
   const [monitorDeviceId, setMonitorDeviceId] = useState(() => localStorage.getItem("pixel-synth-monitor-output") ?? "");
   const [audioDeviceError, setAudioDeviceError] = useState("");
   const [audioDeviceApplying, setAudioDeviceApplying] = useState(false);
+  const audioRefreshDialogRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (!window.GNSynthAndroid || !preferencesOpen || preferencesTab !== "audio" || audioDeviceApplying) return;
+    let active = true;
+    let timer: number;
+    async function updateOutputs() {
+      try {
+        const devices = await invoke<AudioOutputDevice[]>("list_audio_output_devices");
+        if (active) setAudioDevices(devices);
+      } catch {
+        // Keep the last list if a device changes during enumeration.
+      } finally {
+        if (active) timer = window.setTimeout(() => void updateOutputs(), 2000);
+      }
+    }
+    void updateOutputs();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [preferencesOpen, preferencesTab, audioDeviceApplying]);
   const [mainOutputDelayMs, setMainOutputDelayMs] = useState(0);
   const [monitorOutputDelayMs, setMonitorOutputDelayMs] = useState(0);
   const [midiTimingTrimMs, setMidiTimingTrimMs] = useState(0);
@@ -761,6 +759,8 @@ export default function App() {
   const audioDeviceApplyQueueRef = useRef<Promise<void>>(Promise.resolve());
   const audioDeviceApplySequenceRef = useRef(0);
   const audioEngineReadyRef = useRef(false);
+  const audioRecoveryAttemptedRef = useRef(false);
+  const audioRecoveryRunningRef = useRef(false);
   const [songKey, setSongKey] = useState("");
   const [chordTimeline, setChordTimeline] = useState<MidiChordCue[]>([]);
   const [message, setMessage] = useState("Engine not initialized");
@@ -781,6 +781,66 @@ export default function App() {
   }, [message, toastEnabled, showToast]);
 
   const [startupLoading, setStartupLoading] = useState(true);
+  const [starterLibraryInstalled, setStarterLibraryInstalled] = useState<boolean | null>(null);
+  const [starterLibraryProgress, setStarterLibraryProgress] = useState(0);
+  const [starterLibraryPhase, setStarterLibraryPhase] = useState<"idle" | "downloading" | "cancelling" | "indexing">("idle");
+  const [starterLibraryStatus, setStarterLibraryStatus] = useState("");
+  const starterLibraryDownloadInProgress = useRef(false);
+  const starterLibraryOfferShown = useRef(false);
+
+  const downloadStarterLibrary = useCallback(async () => {
+    if (starterLibraryDownloadInProgress.current) return;
+    starterLibraryDownloadInProgress.current = true;
+    setStarterLibraryProgress(0);
+    setStarterLibraryStatus("");
+    setStarterLibraryPhase("downloading");
+    try {
+      const archivePath = await requestAndroidPicker("downloadStarterLibrary");
+      if (!archivePath) {
+        setStarterLibraryStatus("Download cancelled.");
+        return;
+      }
+      setStarterLibraryPhase("indexing");
+      await invoke("index_starter_library", { archivePath });
+      const library = await invoke<IndexedLibrary>("get_indexed_library");
+      setSongs(library.songs);
+      setStarterLibraryInstalled(true);
+      setStarterLibraryStatus("The starter library is ready.");
+      showToast("The starter MIDI library is ready.");
+    } catch (error) {
+      setStarterLibraryStatus(String(error));
+      showToast("Could not install the starter MIDI library.");
+    } finally {
+      starterLibraryDownloadInProgress.current = false;
+      setStarterLibraryPhase("idle");
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    window.__gnsynthStarterLibraryProgress = setStarterLibraryProgress;
+    return () => { delete window.__gnsynthStarterLibraryProgress; };
+  }, []);
+
+  useEffect(() => {
+    const preference = "gnsynth-starter-library-offer-seen";
+    if (!window.GNSynthAndroid || startupLoading || alphaDiagnosticsNoticePending ||
+        starterLibraryInstalled !== false || starterLibraryOfferShown.current ||
+        localStorage.getItem(preference)) return;
+    starterLibraryOfferShown.current = true;
+    void ask("Download the stock GNSynth MIDI library (504 MB)? You can also download it later from Preferences → MIDI Library.", {
+      title: "Starter MIDI Library",
+      okLabel: "Download",
+      cancelLabel: "Not now",
+    }).then(accepted => {
+      localStorage.setItem(preference, "true");
+      if (accepted) {
+        showToast("Downloading the starter MIDI library. View progress in Preferences → MIDI Library.");
+        void downloadStarterLibrary();
+      }
+    }).catch(() => {
+      starterLibraryOfferShown.current = false;
+    });
+  }, [alphaDiagnosticsNoticePending, downloadStarterLibrary, showToast, starterLibraryInstalled, startupLoading]);
   const [installedVersion, setInstalledVersion] = useState("");
   const [availableUpdate, setAvailableUpdate] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState("");
@@ -906,11 +966,6 @@ export default function App() {
     localStorage.setItem("pixel-synth-monitor-mode", String(monitorModeEnabled));
     if (info.initialized) void invoke("set_monitor_mode_enabled", { enabled: monitorModeEnabled }).catch(error => setMessage(`Monitor mode could not be applied: ${String(error)}`));
   }, [monitorModeEnabled, info.initialized]);
-  useEffect(() => {
-    if (!window.GNSynthAndroid) return;
-    void invoke<boolean>("get_virtual_midi_enabled").then(setVirtualMidiEnabled)
-      .catch(error => setVirtualMidiMessage(String(error)));
-  }, []);
   useEffect(() => {
     localStorage.setItem("pixel-synth-monitor-metronome-volume", String(metronomeVolume));
     if (info.initialized) void invoke("set_monitor_metronome", { enabled: metronomeEnabled, volume: metronomeVolume / 100 }).catch(() => {});
@@ -1094,12 +1149,16 @@ export default function App() {
     }
   }
 
-  function queueAudioDeviceChange(next: { main: string; monitor: string }) {
+  function saveAudioRouting(next: AudioRouting) {
     audioDeviceDesiredRef.current = next;
     setMainDeviceId(next.main);
     setMonitorDeviceId(next.monitor);
     localStorage.setItem("pixel-synth-main-output", next.main);
     localStorage.setItem("pixel-synth-monitor-output", next.monitor);
+  }
+
+  function queueAudioDeviceChange(next: AudioRouting) {
+    saveAudioRouting(next);
     const sequence = ++audioDeviceApplySequenceRef.current;
     setAudioDeviceApplying(true);
     setAudioDeviceError("");
@@ -1118,11 +1177,7 @@ export default function App() {
       } catch (error) {
         if (sequence === audioDeviceApplySequenceRef.current) {
           const previous = audioDeviceAppliedRef.current;
-          audioDeviceDesiredRef.current = previous;
-          setMainDeviceId(previous.main);
-          setMonitorDeviceId(previous.monitor);
-          localStorage.setItem("pixel-synth-main-output", previous.main);
-          localStorage.setItem("pixel-synth-monitor-output", previous.monitor);
+          saveAudioRouting(previous);
           setAudioDeviceError(String(error));
           setMessage(`Audio device switch failed. ${String(error)}`);
         }
@@ -1190,21 +1245,17 @@ export default function App() {
       const defaultDevice = devices.find(device => device.isDefault) ?? devices[0];
       const savedMain = localStorage.getItem("pixel-synth-main-output");
       const savedMonitor = localStorage.getItem("pixel-synth-monitor-output") ?? "";
-      // No stored key means first launch: choose Windows default. An explicitly
+      // No stored key means first launch: choose the system default. An explicitly
       // stored empty string means the user intentionally disabled Main output.
-      const nextMain = savedMain === null
-        ? (defaultDevice?.id ?? "")
-        : (savedMain && devices.some(device => device.id === savedMain) ? savedMain : "");
-      const nextMonitor = savedMonitor && devices.some(device => device.id === savedMonitor) ? savedMonitor : "";
+      const migrateOutputId = (id: string) => devices.find(device => device.legacyId === id)?.id ?? id;
+      const nextMain = savedMain === null ? (defaultDevice?.id ?? "") : migrateOutputId(savedMain);
+      const nextMonitor = migrateOutputId(savedMonitor);
       const previous = audioDeviceDesiredRef.current;
       const next = { main: nextMain, monitor: nextMonitor };
-      setMainDeviceId(nextMain);
-      setMonitorDeviceId(nextMonitor);
-      audioDeviceDesiredRef.current = next;
-      localStorage.setItem("pixel-synth-main-output", nextMain);
-      localStorage.setItem("pixel-synth-monitor-output", nextMonitor);
       if (audioEngineReadyRef.current && (previous.main !== next.main || previous.monitor !== next.monitor)) {
         queueAudioDeviceChange(next);
+      } else if (savedMain !== null || defaultDevice) {
+        saveAudioRouting(next);
       }
       return { mainDeviceId: nextMain, monitorDeviceId: nextMonitor };
     } catch (error) {
@@ -1213,6 +1264,21 @@ export default function App() {
         mainDeviceId: localStorage.getItem("pixel-synth-main-output") ?? "",
         monitorDeviceId: localStorage.getItem("pixel-synth-monitor-output") ?? "",
       };
+    }
+  }
+
+  async function refreshAudioDevicesFromPreferences() {
+    const dialog = audioRefreshDialogRef.current;
+    if (!dialog || dialog.open) return;
+    dialog.showModal();
+    try {
+      // Give the WebView a paint before native device discovery starts.
+      await new Promise<void>(resolve => {
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+      });
+      await refreshAudioDevices();
+    } finally {
+      dialog.close();
     }
   }
 
@@ -1286,6 +1352,25 @@ export default function App() {
     }
   }
 
+  async function rebuildAudioEngine(routing: AudioRouting) {
+    audioEngineReadyRef.current = false;
+    const result = await invoke<string>("reset_audio_engine", {
+      mainDeviceId: routing.main || null,
+      monitorDeviceId: routing.monitor || null,
+    });
+    audioEngineReadyRef.current = true;
+    audioDeviceAppliedRef.current = routing;
+    saveAudioRouting(routing);
+    await Promise.all([
+      invoke("set_output_bus_volumes", { mainPercent: mainOutputPercent, monitorPercent: monitorOutputPercent }),
+      invoke("set_monitor_mode_enabled", { enabled: monitorModeEnabled }),
+    ]);
+    const restoredSoundfonts = await invoke<SoundFontEntry[]>("list_soundfonts");
+    setSoundfonts(restoredSoundfonts);
+    await refreshStatus();
+    return { result, restoredSoundfonts };
+  }
+
   async function resetAudioEngine() {
     if (busy) return;
     const reloadSong = info.midi_loaded && Boolean(songKey) ? songKey : "";
@@ -1293,22 +1378,14 @@ export default function App() {
     setEngineError("");
     setPlaybackStopped(true);
     try {
-      const result = await invoke<string>("reset_audio_engine", {
-        mainDeviceId: audioDeviceDesiredRef.current.main || null,
-        monitorDeviceId: audioDeviceDesiredRef.current.monitor || null,
-      });
-      audioEngineReadyRef.current = true;
-      const restoredSoundfonts = await invoke<SoundFontEntry[]>("list_soundfonts");
-      setSoundfonts(restoredSoundfonts);
-      await refreshStatus();
+      const { result, restoredSoundfonts } = await rebuildAudioEngine(audioDeviceDesiredRef.current);
       setMessage(result);
-      setBusy(false);
       if (reloadSong) {
-        await loadLibrarySong(reloadSong, true, restoredSoundfonts);
-        setMessage("Audio engine reset. SoundFonts and the current MIDI song were restored.");
+        if (await loadLibrarySong(reloadSong, true, restoredSoundfonts)) {
+          setMessage("Audio engine reset. SoundFonts and the current MIDI song were restored.");
+        }
       }
     } catch (error) {
-      audioEngineReadyRef.current = false;
       const detail = `Audio engine reset failed: ${String(error)}`;
       setEngineError(detail);
       setMessage(detail);
@@ -1317,6 +1394,70 @@ export default function App() {
       setBusy(false);
     }
   }
+
+  const recoverAudioEngine = useEffectEvent(async () => {
+    if (busy || audioDeviceApplying || document.hidden || audioRecoveryAttemptedRef.current || audioRecoveryRunningRef.current) return;
+    audioRecoveryAttemptedRef.current = true;
+    audioRecoveryRunningRef.current = true;
+    setBusy(true);
+    setAudioDeviceApplying(true);
+    showToast("Audio stopped working. Resetting the engine.");
+    try {
+      setPlaybackStopped(true);
+      const { restoredSoundfonts } = await rebuildAudioEngine(audioDeviceDesiredRef.current);
+      if (!await confirmAudioRendering()) throw new Error("The reset engine could not render audio.");
+      if (songKey) await loadLibrarySong(songKey, true, restoredSoundfonts);
+      setEngineError("");
+      setAudioDeviceError("");
+      showToast("Audio engine restored.");
+    } catch (error) {
+      const detail = `Audio recovery failed: ${String(error)}`;
+      setEngineError(detail);
+      showToast(detail);
+      try { await refreshStatus(); } catch { /* Keep the recovery error visible. */ }
+    } finally {
+      audioRecoveryRunningRef.current = false;
+      setAudioDeviceApplying(false);
+      setBusy(false);
+    }
+  });
+
+  useEffect(() => {
+    if (startupLoading || busy || audioDeviceApplying) return;
+    let active = true;
+    let previous: AudioRenderProgress | undefined;
+    let timer: number;
+    const clearSample = () => { previous = undefined; };
+    async function checkAudio() {
+      try {
+        if (document.hidden) {
+          clearSample();
+          return;
+        }
+        const progress = await invoke<AudioRenderProgress>("audio_render_progress");
+        if (!active || document.hidden) return;
+        if (previous !== undefined) {
+          if (audioIsRendering(previous, progress)) {
+            audioRecoveryAttemptedRef.current = false;
+          } else {
+            await recoverAudioEngine();
+          }
+        }
+        previous = progress;
+      } catch {
+        clearSample();
+      } finally {
+        if (active) timer = window.setTimeout(() => void checkAudio(), 2000);
+      }
+    }
+    document.addEventListener("visibilitychange", clearSample);
+    void checkAudio();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", clearSample);
+    };
+  }, [startupLoading, busy, audioDeviceApplying]);
 
   async function run(action: () => Promise<string>) {
     setBusy(true);
@@ -2368,12 +2509,20 @@ export default function App() {
           setStartupStep("Indexing MIDI library…");
           const libraryStarted = performance.now();
           try {
-            await initializeStarterLibrary();
-            library = "ok";
+            const archivePath = await requestAndroidPicker("getStarterLibrary");
+            if (!active) return;
+            if (archivePath) {
+              await invoke("index_starter_library", { archivePath });
+              library = "ok";
+            }
+            if (active) setStarterLibraryInstalled(Boolean(archivePath));
           } catch (error) {
             library = "failed";
             libraryError = midiIndexErrorCode(error);
-            if (active) setLibraryStartupError(`Bundled MIDI library could not be indexed: ${String(error)}`);
+            if (active) {
+              setStarterLibraryInstalled(false);
+              setStarterLibraryStatus(`Starter library could not be indexed: ${String(error)}`);
+            }
           } finally {
             libraryMs = performance.now() - libraryStarted;
           }
@@ -2408,13 +2557,25 @@ export default function App() {
         if (!active) return;
         try {
           const [master, delays] = await Promise.all([
-          invoke<number>("get_master_volume"),
-          invoke<OutputDelaySettings>("get_output_delays"),
-          refreshPlaylists(), refreshProfiles(), refreshMidiOutputDevices(),
-        ]);
-        if (!active) return;
-        setMasterVolume(master); setMasterVolumeReady(true);
-        setMainOutputDelayMs(delays.mainOutputDelayMs); setMonitorOutputDelayMs(delays.monitorOutputDelayMs); setOutputDelaysReady(true);
+            invoke<number>("get_master_volume"),
+            invoke<OutputDelaySettings>("get_output_delays"),
+            refreshPlaylists(), refreshProfiles(), refreshMidiOutputDevices(),
+            invoke<boolean>("get_midi_output_level")
+              .then(enabled => { if (active) setMidiOutputLevel(enabled); })
+              .catch(error => { if (active) setMidiOutputLevelError(String(error)); }),
+            invoke<ForceMidiOut>("get_force_midi_out")
+              .then(settings => { if (active) setForceMidiOut(settings); })
+              .catch(error => { if (active) setForceMidiOutError(String(error)); }),
+            invoke<WifiMidiSettings[]>("get_wifi_midi_settings")
+              .then(outputs => { if (active) setWifiMidiOutputs(outputs); })
+              .catch(error => { if (active) setWifiMidiError(String(error)); }),
+            window.GNSynthAndroid && invoke<boolean>("get_virtual_midi_enabled")
+              .then(enabled => { if (active) setVirtualMidiEnabled(enabled); })
+              .catch(error => { if (active) setVirtualMidiMessage(String(error)); }),
+          ]);
+          if (!active) return;
+          setMasterVolume(master); setMasterVolumeReady(true);
+          setMainOutputDelayMs(delays.mainOutputDelayMs); setMonitorOutputDelayMs(delays.monitorOutputDelayMs); setOutputDelaysReady(true);
         } catch (settingsError) {
           if (active) setMessage(`Startup settings could not all be loaded: ${String(settingsError)}`);
         }
@@ -2797,6 +2958,7 @@ export default function App() {
   useEffect(() => {
     if (!window.GNSynthAndroid) return;
     window.__gnsynthHandleAndroidBack = () => {
+      if (audioRefreshDialogRef.current?.open) return true;
       const scanner = document.querySelector(".midi-qr-dialog[open]");
       if (scanner) {
         scanner.dispatchEvent(new Event("cancel", { cancelable: true }));
@@ -2977,7 +3139,10 @@ export default function App() {
           <button type="button" className="song-library-trigger" aria-label="Song Library" title="Song Library" aria-expanded={songLibraryOpen} onClick={() => setSongLibraryOpen(open => !open)}><Icon name="music" /></button>
           <div className={`top-song-menu ${songLibraryOpen ? "is-open" : "is-closed"}`} aria-hidden={!songLibraryOpen} inert={!songLibraryOpen}>
             <div className="top-library-toolbar">
-              <input ref={songSearchRef} className="library-search" aria-label="Search song number or title" value={songSearch} onChange={e => setSongSearch(e.target.value)} placeholder="Search song number or title…"/>
+              <label className="library-search-field">
+                <Icon name="search" />
+                <input ref={songSearchRef} className="library-search" aria-label="Search song number or title" value={songSearch} onChange={e => setSongSearch(e.target.value)} placeholder="Search" />
+              </label>
               <button data-icon-only type="button" className="library-menu-close" aria-label={songSearch ? "Clear search" : "Close song library"} onClick={() => {
                 setSelectedLibrarySong(null);
                 if (songSearch) {
@@ -3081,6 +3246,26 @@ export default function App() {
               {preferencesTab === "library" && <div className="preferences-panel">
                 <div className="preferences-panel-title"><div><h3>MIDI Song Library</h3></div><span className="preferences-count">{songs.length} SONGS</span></div>
                 {libraryStartupError && <p role="alert">{libraryStartupError}</p>}
+                {window.GNSynthAndroid && starterLibraryInstalled !== null && <section className="preferences-setting-card" aria-labelledby="starter-library-title">
+                  <div>
+                    <strong id="starter-library-title">Starter MIDI Library</strong>
+                    {starterLibraryPhase === "downloading" && <>
+                      <progress aria-label="Starter library download" max={100} value={starterLibraryProgress} />
+                      <p>{starterLibraryProgress}% downloaded</p>
+                    </>}
+                    <p role="status">
+                      {starterLibraryPhase === "indexing" ? "Indexing the starter library…" :
+                        starterLibraryPhase === "cancelling" ? "Cancelling download…" :
+                        starterLibraryPhase === "idle" ? starterLibraryStatus || (starterLibraryInstalled ? "Installed" : "504 MB download") : ""}
+                    </p>
+                  </div>
+                  {!starterLibraryInstalled && starterLibraryPhase === "idle" && <button type="button" className="btn btn-primary"
+                    onClick={() => void downloadStarterLibrary()}>Download Starter Library</button>}
+                  {starterLibraryPhase === "downloading" && <button type="button" className="btn" onClick={() => {
+                    setStarterLibraryPhase("cancelling");
+                    window.GNSynthAndroid?.cancelStarterLibraryDownload();
+                  }}>Cancel download</button>}
+                </section>}
                 {window.GNSynthAndroid && <div className="preferences-setting-card">
                   <div><strong>Shared MIDI folder</strong><p>Internal storage / GNSynth / Midi Files</p>
                     {sharedMidiStatus && <p role="status">{sharedMidiStatus}</p>}
@@ -3168,11 +3353,11 @@ export default function App() {
                 <div className="preferences-panel-title"><div><h3>Audio Outputs</h3></div><span className="preferences-count">{audioDevices.length} DEVICES</span></div>
                 
         <div className="top-audio-menu">
-<div className="preferences-setting-card audio-engine-preference"><div><strong>Audio Engine</strong><small className="engine-preference-status"><span className={info.initialized ? "status-dot on" : "status-dot"}/>{info.initialized ? "Engine ready" : "Engine offline"}</small></div><button className="btn btn-primary" disabled={busy} onClick={() => void (info.initialized ? resetAudioEngine() : startAudioEngine())}>{busy ? (info.initialized ? "RESETTING…" : "STARTING…") : (info.initialized ? "RESET ENGINE" : "START / RETRY")}</button></div>
+<div className="preferences-setting-card audio-engine-preference"><div><strong>Audio Engine</strong><small className="engine-preference-status"><span className={info.initialized && !engineError ? "status-dot on" : "status-dot"}/>{engineError ? "Engine issue" : info.initialized ? "Engine ready" : "Engine offline"}</small></div><button className="btn btn-primary" disabled={busy || audioDeviceApplying} onClick={() => void (info.initialized ? resetAudioEngine() : startAudioEngine())}>{busy ? (info.initialized ? "RESETTING…" : "STARTING…") : (info.initialized ? "RESET ENGINE" : "START / RETRY")}</button></div>
 <div className="audio-routing-grid">
-          <label className="audio-device-field"><span>MAIN OUTPUT · SPEAKERS</span><select value={mainDeviceId} disabled={audioDeviceApplying} onChange={e => chooseMainDevice(e.target.value)}><option value="">Not selected</option>{audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}{device.isDefault ? " · DEFAULT" : ""}</option>)}</select></label>
-          <label className="audio-device-field"><span>MONITOR OUTPUT · HEADPHONES</span><select value={monitorDeviceId} disabled={audioDeviceApplying} onChange={e => chooseMonitorDevice(e.target.value)}><option value="">Not selected</option>{audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}{device.isDefault ? " · DEFAULT" : ""}</option>)}</select></label>
-          <button className="btn" onClick={() => void refreshAudioDevices()}><Icon name="refresh-cw" /> {audioDeviceApplying ? "APPLYING…" : "REFRESH DEVICES"}</button>
+          <label className="audio-device-field"><span>MAIN OUTPUT · SPEAKERS</span><select value={mainDeviceId} disabled={audioDeviceApplying} onChange={e => chooseMainDevice(e.target.value)}><option value="">Not selected</option>{mainDeviceId && !audioDevices.some(device => device.id === mainDeviceId) && <option value={mainDeviceId} disabled>Saved output unavailable</option>}{audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}{device.isDefault ? " · DEFAULT" : ""}</option>)}</select></label>
+          <label className="audio-device-field"><span>MONITOR OUTPUT · HEADPHONES</span><select value={monitorDeviceId} disabled={audioDeviceApplying} onChange={e => chooseMonitorDevice(e.target.value)}><option value="">Not selected</option>{monitorDeviceId && !audioDevices.some(device => device.id === monitorDeviceId) && <option value={monitorDeviceId} disabled>Saved output unavailable</option>}{audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}{device.isDefault ? " · DEFAULT" : ""}</option>)}</select></label>
+          <button className="btn" disabled={audioDeviceApplying} onClick={() => void refreshAudioDevicesFromPreferences()}><Icon name="refresh-cw" /> {audioDeviceApplying ? "APPLYING…" : "REFRESH DEVICES"}</button>
         </div>
         <div className="audio-device-note">{!info.initialized ? "Audio engine is offline or starting. Device selections are saved and will be used when the engine starts." : audioDeviceApplying ? "Applying audio device change…" : !mainDeviceId ? "Main output is not selected, so the Main mix is silent. The internal render clock stays active so Monitor output can still play." : monitorDeviceId && monitorDeviceId === mainDeviceId ? "Main and Monitor share this device. Both independent mixes are routed to the same output; Monitor Send and Main mute controls remain separate." : monitorDeviceId ? "Dual output is active. Main plays the full mix; Monitor plays channels with MON SEND above 0%, even when those channels are muted on Main." : "Select a Monitor endpoint to enable the Monitor mix. Monitor follows each channel's MON SEND and remains independent of Main mute."} {info.initialized ? "Device changes apply immediately while audio is running." : ""}</div>
         <div className="beat-sync-panel">
@@ -3187,6 +3372,7 @@ export default function App() {
           </div>
           <div className="audio-device-note">For Bluetooth Main + wired headphones, increase the delay on whichever output arrives first until both are aligned. Changes crossfade smoothly while playback continues. Delay settings are saved globally and per song.</div>
         </div>
+        {engineError && <div className="audio-device-error">{engineError}</div>}
         {audioDeviceError && <div className="audio-device-error">Audio device issue: {audioDeviceError}</div>}
 </div>
       
@@ -3248,9 +3434,8 @@ export default function App() {
                   </>}
                   {virtualMidiMessage && <p role="status">{virtualMidiMessage}</p>}
                 </section>}
-                <div>
+                <div className="wifi-midi-heading">
                   <strong>Wi-Fi MIDI</strong>
-                  
                   <button type="button" className="btn midi-bridge-download-button" onClick={() => { setPreferencesTab("security"); setPreferencesMenuOpen(false); }}>
                     <Icon name="download" /> Get GN MIDI Bridge
                   </button>
@@ -3330,7 +3515,7 @@ export default function App() {
           </div>
           <footer className="preferences-footer">
             <div className="preferences-footer-actions">
-              <button type="button" className="btn" disabled={!info.initialized} onClick={() => void invoke<string>("play_output_sync_test").then(setMessage).catch(error => setMessage(`Sync test issue: ${String(error)}`))}><Icon name="play" /> Test Tone</button>
+              <button type="button" className="btn preferences-test-tone" disabled={!info.initialized} onClick={() => void invoke<string>("play_output_sync_test").then(setMessage).catch(error => setMessage(`Sync test issue: ${String(error)}`))}><Icon name="play" /> Test Tone</button>
               <button type="button" className="btn" aria-haspopup="dialog" onClick={() => {
                 setPreferencesOpen(false);
                 setPlayedSongsOpen(true);
@@ -3493,19 +3678,23 @@ export default function App() {
       <section id="app-mixer" ref={mixerSectionRef} className={`mixer-section mobile-drawer-panel ${drawerClass("mixer")}`}>
         <div className="section-title-row mixer-section-toolbar"><button data-icon-only className="mobile-panel-close" onClick={() => setMobileDrawer(null)} aria-label="Close mixer"><Icon name="x" /></button>
           <h2 className="mixer-panel-title">MIXER</h2>
-          <div className="mixer-meta"><label className={`monitor-mode-toggle ${monitorModeEnabled ? "is-active" : ""}`} title={monitorModeEnabled ? "Independent Monitor mix: channel MON OUT sends and Monitor metronome are active" : "Monitor mirrors the Main output mix"}><input type="checkbox" checked={monitorModeEnabled} onChange={e => setMonitorModeEnabled(e.target.checked)} /><span className="monitor-mode-indicator"/><b>MONITOR MODE</b><small>{monitorModeEnabled ? "ON" : "MAIN MIX"}</small></label><button type="button" className="quick-mute-toggle" title="Mute all channels except percussion and bass. Keep MIDI channel 2 when bass is undetected." disabled={busy} onClick={applyQuickMute}><Icon name="volume-x" /> QUICK MUTE</button><button type="button" className="unmute-all-toggle" onClick={unmuteAllChannels}><Icon name="volume-2" /> UNMUTE ALL</button></div>
+          <div className="mixer-meta"><label className={`monitor-mode-toggle ${monitorModeEnabled ? "is-active" : ""}`} title={monitorModeEnabled ? "Independent Monitor mix: channel MON OUT sends and Monitor metronome are active" : "Monitor mirrors the Main output mix"}><input type="checkbox" checked={monitorModeEnabled} onChange={e => setMonitorModeEnabled(e.target.checked)} /><span className="monitor-mode-indicator"/><b>MONITOR MODE</b><small>{monitorModeEnabled ? "ON" : "MAIN MIX"}</small></label>
+            <button type="button" className="quick-mute-toggle" title="Mute all channels except percussion and bass. Keep MIDI channel 2 when bass is undetected." disabled={busy} onClick={applyQuickMute}><Icon name="volume-x" /> QUICK MUTE</button>
+            <button type="button" className="unmute-all-toggle" onClick={unmuteAllChannels}><Icon name="volume-2" /> UNMUTE ALL</button>
+          </div>
         </div>
         <div className="collapse-body">
-          <div className="mixer-output-faders" aria-label="Main and Monitor output levels">
-            <details className="mixer-output-collapse">
-              <summary><span>MAIN OUTPUT</span><b>{mainOutputPercent}%</b></summary>
+          <details className="mixer-output-faders">
+            <summary>
+              <span className="mixer-output-level"><Icon name="volume-2" /> MAIN OUTPUT <b>{mainOutputPercent}%</b></span>
+              <span className="mixer-output-level monitor"><Icon name="headphones" /> MONITOR OUTPUT <b>{monitorOutputPercent}%</b></span>
+              <Icon name="chevron-down" className="mixer-output-chevron" />
+            </summary>
+            <div className="mixer-output-sliders">
               <label className="mixer-output-fader"><GuardedRange aria-label="Main output level percentage" min="0" max="100" step="1" value={mainOutputPercent} onValueChange={value => setMainOutputPercent(value)} /></label>
-            </details>
-            <details className="mixer-output-collapse monitor">
-              <summary><span>MONITOR OUTPUT</span><b>{monitorOutputPercent}%</b></summary>
               <label className="mixer-output-fader monitor"><GuardedRange aria-label="Monitor output level percentage" min="0" max="100" step="1" value={monitorOutputPercent} onValueChange={value => setMonitorOutputPercent(value)} /></label>
-            </details>
-          </div>
+            </div>
+          </details>
           <div className="mobile-channel-selector" aria-label="Select mixer channel">
             {channels.map((channel, index) => {
               const instrument = lyrics.channelInstruments[index] || channelName(index);
@@ -3708,6 +3897,12 @@ export default function App() {
         </div>
       </>}
       {alphaDiagnosticsNoticePending && !startupLoading && <AlphaDiagnosticsNotice onChoose={chooseAlphaDiagnostics} />}
+      <dialog ref={audioRefreshDialogRef} className="preferences-qr-dialog" aria-labelledby="audio-refresh-title" onCancel={event => event.preventDefault()}>
+        <div className="audio-refresh-status" role="status">
+          <span className="app-toast-spinner" aria-hidden="true" />
+          <strong id="audio-refresh-title">Refreshing audio devices…</strong>
+        </div>
+      </dialog>
       {preferencesQr && <PreferencesQrDialog qr={preferencesQr} onClose={() => setPreferencesQr(null)} />}
       {confirmDialog && <div className="confirm-overlay" role="presentation">
         <section className="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">

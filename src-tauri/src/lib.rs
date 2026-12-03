@@ -113,6 +113,8 @@ fn list_played_songs(state: State<'_, AppState>) -> Result<Vec<PlayedSong>, Stri
 #[serde(rename_all = "camelCase")]
 struct AudioOutputDevice {
     id: String,
+    #[cfg(target_os = "android")]
+    legacy_id: String,
     name: String,
     is_default: bool,
     channels: Option<u16>,
@@ -121,23 +123,43 @@ struct AudioOutputDevice {
 
 #[tauri::command]
 fn list_audio_output_devices() -> Result<Vec<AudioOutputDevice>, String> {
-    use cpal::traits::{DeviceTrait, HostTrait};
+    use cpal::traits::DeviceTrait;
     let host = cpal::default_host();
-    let default_name = host.default_output_device().and_then(|d| d.name().ok());
-    let devices = host.output_devices().map_err(|e| format!("Could not enumerate audio output devices: {}", e))?;
-    let mut result = Vec::new();
-    for (index, device) in devices.enumerate() {
-        let name = device.name().unwrap_or_else(|_| format!("Audio output {}", index + 1));
-        let config = device.default_output_config().ok();
-        result.push(AudioOutputDevice {
-            id: index.to_string(),
-            is_default: default_name.as_deref() == Some(name.as_str()),
-            name,
-            channels: config.as_ref().map(|c| c.channels()),
-            sample_rate: config.as_ref().map(|c| c.sample_rate().0),
-        });
+    #[cfg(target_os = "android")]
+    {
+        use oboe::AudioDeviceType;
+        return Ok(fluidsynth::android_audio_outputs(&host)?.into_iter().map(|(port, device, legacy_index)| {
+            let config = device.default_output_config().ok();
+            let is_speaker = matches!(port.device_type, AudioDeviceType::BuiltinSpeaker | AudioDeviceType::BuiltinSpeakerSafe);
+            AudioOutputDevice {
+                id: format!("android:{}", port.id),
+                legacy_id: legacy_index.to_string(),
+                name: if is_speaker { "Phone speaker".into() } else { port.product_name },
+                is_default: is_speaker,
+                channels: config.as_ref().map(|config| config.channels()),
+                sample_rate: config.as_ref().map(|config| config.sample_rate().0),
+            }
+        }).collect());
     }
-    Ok(result)
+    #[cfg(not(target_os = "android"))]
+    {
+        use cpal::traits::HostTrait;
+        let default_name = host.default_output_device().and_then(|d| d.name().ok());
+        let devices = host.output_devices().map_err(|e| format!("Could not enumerate audio output devices: {}", e))?;
+        let mut result = Vec::new();
+        for (index, device) in devices.enumerate() {
+            let name = device.name().unwrap_or_else(|_| format!("Audio output {}", index + 1));
+            let config = device.default_output_config().ok();
+            result.push(AudioOutputDevice {
+                id: index.to_string(),
+                is_default: default_name.as_deref() == Some(name.as_str()),
+                name,
+                channels: config.as_ref().map(|c| c.channels()),
+                sample_rate: config.as_ref().map(|c| c.sample_rate().0),
+            });
+        }
+        Ok(result)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -2253,6 +2275,12 @@ fn engine_status(state: State<'_, AppState>) -> Result<EngineStatus, String> {
 }
 
 #[tauri::command]
+fn audio_render_progress(state: State<'_, AppState>) -> Result<Option<(u64, Option<u64>)>, String> {
+    let slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
+    Ok(slot.as_ref().map(FluidSynthEngine::audio_render_progress))
+}
+
+#[tauri::command]
 fn get_live_lyrics(state: State<'_, AppState>) -> Result<LiveSnapshot, String> {
     state.live.read()
         .map(|live| live.clone())
@@ -3500,6 +3528,23 @@ fn write_stock_soundfont(path: &Path) -> std::io::Result<()> {
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
     }
+    #[cfg(target_os = "android")]
+    {
+        let staged = path.with_extension("sf2.tmp");
+        let result = (|| {
+            let compressed: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stock-soundfont.sf2.gz"));
+            let mut source = flate2::read::GzDecoder::new(compressed);
+            let mut output = fs::File::create(&staged)?;
+            std::io::copy(&mut source, &mut output)?;
+            drop(output);
+            fs::rename(&staged, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(staged);
+        }
+        result
+    }
+    #[cfg(not(target_os = "android"))]
     fs::write(path, include_bytes!("../soundfonts/soundfont.sf2"))
 }
 
@@ -3807,7 +3852,7 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            list_audio_output_devices, list_midi_output_devices, get_force_midi_out, set_force_midi_out, get_wifi_midi_settings, set_wifi_midi_settings, parse_wifi_midi_qr,
+            list_audio_output_devices, audio_render_progress, list_midi_output_devices, get_force_midi_out, set_force_midi_out, get_wifi_midi_settings, set_wifi_midi_settings, parse_wifi_midi_qr,
             get_virtual_midi_enabled, set_virtual_midi_enabled, send_virtual_midi_test, send_wifi_midi_test, get_midi_output_timing, set_midi_output_timing_trim, get_midi_output_level, set_midi_output_level,
             engine_initialize, reset_audio_engine, analyze_midi_chords, set_audio_output_devices, get_master_volume, set_master_volume, get_output_gain_db, set_output_gain_db, get_output_delays, set_output_delays, play_output_sync_test, get_peak_meters, get_mixer_indicators,
             set_monitor_mode_enabled, set_output_bus_volumes, set_monitor_metronome, schedule_monitor_metronome, cancel_monitor_metronome,

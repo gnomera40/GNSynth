@@ -32,7 +32,7 @@ npm.cmd ci
 npm.cmd run tauri -- android build --debug --apk --target aarch64
 ```
 
-Official Android releases include the stock GNSynth MIDI library. To include it in a local build, place the archive at `src-tauri/gen/android/app/src/main/assets/midi/starter-library.zip` before building. Git ignores this archive. You can also import your own MIDI folder or ZIP archive in the app.
+Android offers the stock GNSynth MIDI library as a separate download. If you skip it at startup, open **Preferences → MIDI Library → Download Starter Library**. You can also import your own MIDI folder or ZIP archive.
 
 Publish production Android builds as version tags such as `v1.0.0`. Attach the signed ARM64 build as `GNSynth-android-arm64.apk` so the in-app check can identify Android releases. Sign every public APK with the same release key so existing installs can update in place.
 

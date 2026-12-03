@@ -1,6 +1,7 @@
 
 {
   "productName": "GNSynth",
+  "version": "1.0.0",
   "identifier": "com.pixelprints.gnsynth",
   "app": {
     "security": {
@@ -8,6 +9,9 @@
     }
   },
   "bundle": {
-    "resources": []
+    "resources": [],
+    "android": {
+      "versionCode": 1000002
+    }
   }
 }

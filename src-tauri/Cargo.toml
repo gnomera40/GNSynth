@@ -10,6 +10,7 @@ name = "pixel_synth_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+flate2 = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
@@ -27,3 +28,7 @@ sha2 = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 cpal = "0.15"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+flate2 = "1"
+oboe = { version = "0.6", features = ["java-interface"] }

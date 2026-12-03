@@ -1,5 +1,13 @@
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=DM+Mono:wght@400;500&display=swap');
 
+@font-face {
+  font-family: "Roboto Condensed";
+  src: url("/fonts/roboto-condensed.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 /* Keep Android app text from being selected by a long press. */
 .android-app {
   -webkit-user-select: none;
@@ -331,7 +339,7 @@ body { font-size: 14px; }
 .top-song-menu.is-closed { visibility: hidden; pointer-events: none; }
 .top-library-toolbar{display:grid;grid-template-columns:minmax(180px,1fr) auto auto;gap:8px;margin-bottom:12px}
 .top-library-toolbar input{min-width:0;padding:10px;background:#080e16;border:1px solid #344255;border-radius:6px;color:#edf2f7;font-size:10px}
-.top-library-toolbar .library-search{grid-column:1/-1;min-height:40px;padding:10px 14px;border:1px solid #b7f34a;background:#182315;color:#fff;font-size:13px;font-weight:600;box-shadow:0 0 0 1px #b7f34a22}
+.top-library-toolbar .library-search{min-height:40px;padding:10px 14px;border:1px solid #b7f34a;background:#182315;color:#fff;font-size:13px;font-weight:600;box-shadow:0 0 0 1px #b7f34a22}
 .top-library-toolbar .library-search::placeholder{color:#a9c18c}
 .top-library-toolbar .btn{margin:0}
 .top-song-menu .library-list{max-height:calc(48 * var(--app-vh) / 100);min-height:120px;overflow:auto;border:1px solid #344255;background:#080e16;border-radius:7px}
@@ -2124,7 +2132,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
   .top-song-menu { z-index:2200; top:calc(112px + env(safe-area-inset-top) + 5px); left:6px; right:6px; width:auto; max-height:calc(var(--app-dvh) - 130px); overflow:hidden; }
   .top-library-toolbar { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:6px; }
   .top-library-toolbar input[readonly] { grid-column:1/-1; min-width:0; width:100%; }
-  .top-library-toolbar .library-search { grid-column:1/-1; min-width:0; width:100%; }
   .top-library-toolbar .btn { min-width:0; padding:7px 9px; font-size:10px; }
   .top-song-menu .library-list { max-height:calc(var(--app-dvh) - 260px); overflow-y:auto; }
   .top-song-menu .library-song {
@@ -3510,7 +3517,7 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     gap: 7px !important;
     align-items: center !important;
   }
-  .top-library-toolbar .library-search {
+  .top-library-toolbar .library-search-field {
     grid-column: 1 !important;
     min-width: 0 !important;
     width: 100% !important;
@@ -6052,16 +6059,8 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
   opacity:0;
   transition:opacity 220ms ease;
 }
-.preferences-overlay .preferences-window {
-  opacity:0;
-  transform:translate3d(0,16px,0) scale(.985);
-  transition:transform 240ms cubic-bezier(.2,.8,.2,1), opacity 200ms ease;
-  will-change:transform,opacity;
-}
 .preferences-overlay.is-open { opacity:1; }
-.preferences-overlay.is-open .preferences-window { opacity:1; transform:translate3d(0,0,0) scale(1); animation:preferencesEnter 240ms cubic-bezier(.2,.8,.2,1) both; }
 .preferences-overlay.is-closing { opacity:0; pointer-events:none; }
-.preferences-overlay.is-closing .preferences-window { opacity:0; transform:translate3d(0,12px,0) scale(.985); }
 
 /* Keep motion compositor-friendly and avoid expensive blur during drawer transitions. */
 .mobile-drawer-panel,
@@ -6077,7 +6076,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
   *,*::before,*::after { scroll-behavior:auto !important; animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; }
 }
 
-@keyframes preferencesEnter { from { opacity:0; transform:translate3d(0,16px,0) scale(.985); } to { opacity:1; transform:translate3d(0,0,0) scale(1); } }
 
 /* Mobile playlist compact rows: one-line song entries with a moving title. */
 @media (max-width: 700px) {
@@ -6325,15 +6323,43 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
 }
 
 
-/* Fix 34: independent percentage faders for the final Main and Monitor buses. */
-.mixer-output-faders{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:12px 14px;margin:0 0 14px;background:#111a25;border:1px solid #293748;border-radius:9px}
-.mixer-output-fader{display:flex;flex-direction:column;gap:8px;min-width:0;font:800 9px Inter, "Segoe UI", sans-serif;letter-spacing:.08em;color:#9aa8b9}
-.mixer-output-fader span{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.mixer-output-fader b{color:#b7f34a;font-size:12px}
-.mixer-output-fader input{width:100%;accent-color:#b7f34a;cursor:pointer}
-.mixer-output-fader.monitor b{color:#8fd5ff}
-.mixer-output-fader.monitor input{accent-color:#8fd5ff}
-@media(max-width:520px){.mixer-output-faders{grid-template-columns:1fr;gap:14px;padding:12px}.mixer-output-fader{font-size:10px}.mixer-output-fader input{height:22px}}
+.mixer-output-faders {
+  padding: 8px 12px;
+  margin: 0 0 14px;
+  background: #111a25;
+  border: 1px solid #293748;
+  border-radius: 9px;
+}
+.mixer-output-faders > summary,
+.mixer-output-sliders {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) 14px;
+  gap: 8px;
+  align-items: center;
+}
+.mixer-output-faders > summary { cursor: pointer; list-style: none; color: #9aa8b9; }
+.mixer-output-faders > summary::-webkit-details-marker { display: none; }
+.mixer-output-level {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  white-space: nowrap;
+  font: 800 9px Inter, "Segoe UI", sans-serif;
+}
+.mixer-output-level > .app-icon,
+.mixer-output-chevron { width: 14px; height: 14px; flex: none; }
+.mixer-output-faders[open] .mixer-output-chevron { transform: rotate(180deg); }
+.mixer-output-level b { margin-inline-start: auto; color: #b7f34a; font-size: 12px; }
+.mixer-output-level.monitor b { color: #8fd5ff; }
+.mixer-output-sliders { padding-top: 6px; }
+.mixer-output-fader { display: flex; min-width: 0; }
+.mixer-output-fader input { width: 100%; min-width: 0; accent-color: #b7f34a; cursor: pointer; }
+.mixer-output-fader.monitor input { accent-color: #8fd5ff; }
+@media (max-width: 520px) {
+  .mixer-output-faders { padding: 6px; }
+  .mixer-output-fader input { height: 22px; }
+}
 
 /* Per-channel MIDI instrument override controls */
 .instrument-override-row{display:flex;flex-direction:column;gap:6px;padding:8px;margin:6px 0;border:1px solid var(--border-color,rgba(128,128,128,.25));border-radius:8px;min-width:0}
@@ -6346,6 +6372,9 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
 .channel-program-select{min-width:0;}
 .channel-program-select select{width:100%;max-width:100%;min-width:0;border:0;background:transparent;color:inherit;font:inherit;font-size:inherit;font-weight:700;text-align:center;text-overflow:ellipsis;outline-offset:2px;}
 .channel-program-select select option{background:var(--panel-bg,#20242b);color:var(--text-color,#fff);}
+.mixer-section :is(.channel-tile-name, .channel-name, .channel-program-select select, .channel-program-select option) {
+  font-family: "Roboto Condensed", "Arial Narrow", sans-serif !important;
+}
 
 /* Fix 37: taller channel program selector prevents clipped AUTO/program labels. */
 .channel-name.channel-program-select{min-height:44px;display:flex;align-items:center;justify-content:center;padding:4px 0;overflow:visible;}
@@ -6353,7 +6382,17 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
 @media(max-width:700px){.channel-name.channel-program-select{min-height:48px;padding:5px 0}.channel-program-select select{min-height:40px;line-height:1.3}}
 
 /* Fix 38: compact mixer utility controls and readable program selector. */
-.mixer-meta { flex-wrap:wrap; gap:8px; }
+.mixer-section .mixer-section-toolbar .mixer-meta { flex-wrap: nowrap; gap: 5px; }
+.mixer-meta > button { display: inline-flex; align-items: center; justify-content: center; gap: 3px; }
+@media (max-width: 760px) {
+  .mixer-section.mobile-drawer-visible .mixer-section-toolbar .mixer-meta { flex-wrap: nowrap; gap: 4px; }
+  .mixer-section.mobile-drawer-visible .mixer-meta > :is(.monitor-mode-toggle, .quick-mute-toggle, .unmute-all-toggle) {
+    min-height: 36px;
+    padding-inline: 5px;
+    gap: 3px;
+    letter-spacing: 0;
+  }
+}
 .quick-mute-toggle {
   min-height:30px; padding:6px 11px; border:1px solid #8d4545; border-radius:6px;
   background:#2a1b20; color:#f2b8b8; font:800 9px Inter, "Segoe UI", sans-serif;
@@ -6384,19 +6423,8 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
   }
 }
 
-/* Fix 39 — one-shot Quick Mute, independently collapsible output faders, shorter selectors. */
+/* One-shot Quick Mute and compact channel selectors. */
 .quick-mute-toggle.is-active { background:#2a1b20; border-color:#8d4545; color:#f2b8b8; box-shadow:none; }
-.mixer-output-faders { align-items:start; }
-.mixer-output-collapse { min-width:0; padding:8px 10px; border:1px solid #293748; border-radius:7px; background:#0d1520; }
-.mixer-output-collapse summary { display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer; list-style:none; color:#9aa8b9; font:800 9px Inter, "Segoe UI", sans-serif; letter-spacing:.08em; }
-.mixer-output-collapse summary::-webkit-details-marker { display:none; }
-.mixer-output-collapse summary::before { content:"▸"; color:#b7f34a; margin-right:2px; }
-.mixer-output-collapse[open] summary::before { content:"▾"; }
-.mixer-output-collapse summary span { flex:1; }
-.mixer-output-collapse summary b { color:#b7f34a; font-size:12px; }
-.mixer-output-collapse.monitor summary b { color:#8fd5ff; }
-.mixer-output-collapse .mixer-output-fader { padding-top:10px; }
-.mixer-output-collapse.monitor input { accent-color:#8fd5ff; }
 .channel-name.channel-program-select { min-height:44px !important; padding:3px 2px !important; }
 .channel-program-select select { min-height:36px !important; padding:3px 2px !important; }
 @media(max-width:700px) {
@@ -6604,7 +6632,18 @@ input.guarded-range { touch-action: pan-y; }
 .preferences-window .profile-entry button[data-icon-only] { min-width:38px; }
 .preferences-window .preferences-panel .soundfont-priority-row { gap:9px !important; }
 .preferences-window .preferences-footer .btn { margin:0; min-height:38px; }
-.preferences-footer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-inline-start: auto; }
+.preferences-footer-actions { display: flex; flex-wrap: nowrap; justify-content: flex-end; gap: 8px; margin-inline-start: auto; }
+.preferences-footer-actions .btn { white-space: nowrap; }
+.preferences-window .preferences-footer .preferences-test-tone {
+  background: #ed8627;
+  border-color: #ed8627;
+  color: #17120c;
+}
+@media (max-width: 480px) {
+  .preferences-footer-actions { gap: 4px; }
+  .preferences-window .preferences-footer { padding-inline: 8px; }
+  .preferences-footer-actions .btn { padding-inline: 6px; }
+}
 .preferences-general-settings { display: grid; gap: 1px; }
 .preferences-general-settings > label {
   display: flex;
@@ -6837,19 +6876,6 @@ input.guarded-range { touch-action: pan-y; }
   .android-app .mobile-primary-nav > .mobile-more-controls,
   .android-app .mobile-drawer-scrim[data-drawer="controls"],
   .android-app .mobile-controls-panel { display: none !important; }
-  .android-app .preferences-overlay {
-    display: grid;
-    place-items: center;
-    padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
-      max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-  }
-  .android-app .preferences-overlay .preferences-window {
-    width: min(680px, 100%);
-    height: min(340px, 92%);
-    min-height: 0;
-    max-height: 100%;
-    border-radius: 12px;
-  }
   .android-app .preferences-header,
   .android-app .preferences-footer { flex: none; padding: 5px 12px; }
   .android-app .preferences-heading { gap: 8px; }
@@ -7279,15 +7305,13 @@ body { min-width: min(320px, 100%); }
 :root[data-color-scheme="light"] .confirm-dialog p { color: #465665; }
 :root[data-color-scheme="light"] .confirm-dialog-kicker { color: #785019; }
 :root[data-color-scheme="light"] .confirm-dialog .btn-danger { color: #fff; }
-:root[data-color-scheme="light"] .mixer-section .mixer-output-faders,
-:root[data-color-scheme="light"] .mixer-section .mixer-output-collapse {
+:root[data-color-scheme="light"] .mixer-section .mixer-output-faders {
   background: #edf2f6;
   border-color: #bdcbd6;
 }
-:root[data-color-scheme="light"] .mixer-section .mixer-output-collapse summary { color: #435666; }
-:root[data-color-scheme="light"] .mixer-section .mixer-output-collapse summary::before,
-:root[data-color-scheme="light"] .mixer-section .mixer-output-collapse summary b { color: #286148; }
-:root[data-color-scheme="light"] .mixer-section .mixer-output-collapse.monitor summary b { color: #225d83; }
+:root[data-color-scheme="light"] .mixer-output-faders > summary { color: #435666; }
+:root[data-color-scheme="light"] .mixer-output-level b { color: #286148; }
+:root[data-color-scheme="light"] .mixer-output-level.monitor b { color: #225d83; }
 :root[data-color-scheme="light"] .mixer-section .channel-strip select,
 :root[data-color-scheme="light"] .mixer-section .channel-strip select option {
   color: #26323d !important;
@@ -7494,25 +7518,24 @@ body { min-width: min(320px, 100%); }
 
 .preferences-overlay {
   box-sizing: border-box;
-  grid-template-rows: minmax(0, 1fr);
-  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
-    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  background: var(--surface, #171b21);
 }
 .preferences-overlay .preferences-window {
+  width: 100%;
+  height: 100%;
   min-height: 0;
   max-height: 100%;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
 }
-.android-app .preferences-overlay {
-  padding-top: max(12px, env(safe-area-inset-top), var(--android-status-bar-overlap, 0px));
+.android-app:not(.android-status-bar-hidden) .preferences-overlay {
+  padding-top: max(env(safe-area-inset-top), var(--android-status-bar-overlap, 0px));
 }
-.android-app.android-status-bar-hidden .preferences-overlay {
-  padding-top: max(12px, env(safe-area-inset-top));
-}
-.android-app .preferences-overlay .preferences-window {
-  height: min(760px, 100%);
-}
-@media (orientation: landscape) {
-  .android-app .preferences-overlay .preferences-window { height: min(460px, 100%); }
+.preferences-window {
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
 }
 
 .app-shell .top-song-menu .library-list {
@@ -7560,3 +7583,31 @@ body { min-width: min(320px, 100%); }
 .alpha-diagnostics-notice .preferences-qr-content { padding: 18px; text-align: center; }
 .alpha-diagnostics-notice p { margin: 0; line-height: 1.45; }
 .alpha-diagnostics-notice .preferences-qr-content > div { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+
+.audio-refresh-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+}
+
+.top-library-toolbar .library-search-field {
+  position: relative;
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.top-library-toolbar .library-search-field > .library-search {
+  width: 100%;
+  padding-inline-start: 36px;
+}
+.library-search-field > .app-icon {
+  position: absolute;
+  z-index: 1;
+  inset-inline-start: 12px;
+  top: 50%;
+  width: 16px;
+  height: 16px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}

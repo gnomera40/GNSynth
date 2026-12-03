@@ -150,7 +150,7 @@
   border-color: var(--success);
 }
 
-:root[data-theme] :is(.channel-strip, .mixer-section.mobile-drawer-visible .channel-strip.mobile-channel-active, .channel-tile-wrap > .channel-tile, .mixer-output-faders, .mixer-output-collapse, .queue-track, .top-song-menu .library-list, .playlist-track-list, .playlist-options-row) {
+:root[data-theme] :is(.channel-strip, .mixer-section.mobile-drawer-visible .channel-strip.mobile-channel-active, .channel-tile-wrap > .channel-tile, .mixer-output-faders, .queue-track, .top-song-menu .library-list, .playlist-track-list, .playlist-options-row) {
   background: var(--panel) !important;
   color: var(--text);
   border-color: var(--line) !important;
@@ -171,7 +171,7 @@
   background: var(--accent-fill) !important;
 }
 :root[data-theme] .queue-count-banner { color: var(--on-accent); }
-:root[data-theme] :is(.channel-number, .channel-tile .channel-tile-top, .mixer-output-collapse summary b, .mixer-output-collapse.monitor summary b, .queue-modal-header h2 span, .lyrics-countdown, .lyrics-current .word-highlight) {
+:root[data-theme] :is(.channel-number, .channel-tile .channel-tile-top, .mixer-output-level b, .queue-modal-header h2 span, .lyrics-countdown, .lyrics-current .word-highlight) {
   color: var(--accent) !important;
 }
 :root[data-theme] .workspace-panels .lyrics-lines-viewport .lyrics-current { color: var(--text) !important; }
@@ -186,7 +186,7 @@
 }
 :root[data-theme] :is(
   .kicker, .dock-song small, .dock-stepper, .system-dock-control, .meter-scale,
-  .mixer-output-collapse summary, .channel-tile-state, .channel-mode-row label,
+  .mixer-output-faders > summary, .channel-tile-state, .channel-mode-row label,
   .channel-sf-row label, .channel-strip .mobile-fader-row label, .channel-strip .mobile-volume-control label,
   .fader-group label, .pan-ends, .reverb-send-note, .monitor-send-note, .instrument-name, .meter-note,
   .library-empty, .queue-empty, .queue-modal-note, .queue-modal-header small, .queue-track-number,
@@ -451,7 +451,7 @@ button[data-icon-only] {
 }
 
 :root[data-theme] .android-app :is(
-  .lyrics-screen, .preferences-window, .queue-modal, .confirm-dialog, .top-song-menu
+  .lyrics-screen, .queue-modal, .confirm-dialog, .top-song-menu
 ) {
   border: 1px solid var(--mobile-edge);
   border-radius: var(--mobile-panel-radius);
@@ -559,6 +559,13 @@ button[data-icon-only] {
 .android-app .played-songs-dialog::backdrop {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+}
+
+.wifi-midi-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
 }
 
 .preferences-window .midi-bridge-download-button {

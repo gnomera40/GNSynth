@@ -722,6 +722,7 @@ struct MonitorAudioRing {
     tail: AtomicU64,
     overflows: AtomicU64,
     underflows: AtomicU64,
+    output_frames: AtomicU64,
 }
 unsafe impl Sync for MonitorAudioRing {}
 
@@ -736,6 +737,7 @@ impl MonitorAudioRing {
             tail: AtomicU64::new(0),
             overflows: AtomicU64::new(0),
             underflows: AtomicU64::new(0),
+            output_frames: AtomicU64::new(0),
         }
     }
 
@@ -1338,6 +1340,7 @@ fn build_monitor_output_stream(
             device.build_output_stream(
                 config,
                 move |output: &mut [f32], _| {
+                    reader.ring.output_frames.fetch_add((output.len() / channels.max(1)) as u64, Ordering::Relaxed);
                     for sample_frame in output.chunks_exact_mut(channels.max(1)) {
                         let mut frame = reader.next_frame();
                         let level = ring_level.load(Ordering::Relaxed).min(100) as f32 * 0.01;
@@ -1361,6 +1364,7 @@ fn build_monitor_output_stream(
             device.build_output_stream(
                 config,
                 move |output: &mut [i16], _| {
+                    reader.ring.output_frames.fetch_add((output.len() / channels.max(1)) as u64, Ordering::Relaxed);
                     for sample_frame in output.chunks_exact_mut(channels.max(1)) {
                         let mut frame = reader.next_frame();
                         let level = ring_level.load(Ordering::Relaxed).min(100) as f32 * 0.01;
@@ -1386,6 +1390,7 @@ fn build_monitor_output_stream(
             device.build_output_stream(
                 config,
                 move |output: &mut [u16], _| {
+                    reader.ring.output_frames.fetch_add((output.len() / channels.max(1)) as u64, Ordering::Relaxed);
                     let to_u16 = |sample: f32| (((sample.clamp(-1.0, 1.0) + 1.0) * 0.5) * u16::MAX as f32) as u16;
                     for sample_frame in output.chunks_exact_mut(channels.max(1)) {
                         let mut frame = reader.next_frame();
@@ -1408,12 +1413,52 @@ fn build_monitor_output_stream(
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn android_audio_outputs(host: &cpal::Host) -> Result<Vec<(oboe::AudioDeviceInfo, cpal::Device, usize)>, String> {
+    use oboe::{AudioDeviceDirection, AudioDeviceInfo, AudioDeviceType};
+
+    // CPAL's Oboe backend enumerates this same Android list, but its public
+    // devices omit the Android port ID, direction, and device type.
+    let read_ports = || AudioDeviceInfo::request(AudioDeviceDirection::InputOutput);
+    let ports = read_ports()?;
+    let devices: Vec<_> = host.devices().map_err(|error| error.to_string())?.collect();
+    let current_ports = read_ports()?;
+    if !ports.iter().map(|port| port.id).eq(current_ports.iter().map(|port| port.id))
+        || ports.len() != devices.len()
+        || ports.iter().zip(&devices).any(|(port, device)| device.name().ok().as_deref() != Some(port.product_name.as_str()))
+    {
+        return Err("Audio devices changed during discovery. Refresh the audio device list.".into());
+    }
+
+    let has_speaker = ports.iter().any(|port| matches!(port.device_type, AudioDeviceType::BuiltinSpeaker));
+    Ok(ports.into_iter().zip(devices)
+        .filter(|(_, device)| device.supported_output_configs().is_ok_and(|mut configs| configs.next().is_some()))
+        .enumerate()
+        .filter(|(_, (port, _))| port.direction.is_output() && match port.device_type {
+            AudioDeviceType::BuiltinEarpiece | AudioDeviceType::Telephony | AudioDeviceType::RemoteSubmix => false,
+            AudioDeviceType::BuiltinSpeakerSafe => !has_speaker,
+            _ => true,
+        })
+        .map(|(legacy_index, (port, device))| (port, device, legacy_index))
+        .collect())
+}
+
 fn output_device_by_id(host: &cpal::Host, id: Option<&str>, role: &str) -> Result<cpal::Device, String> {
     if let Some(raw_id) = id.filter(|value| !value.trim().is_empty()) {
-        let index = raw_id.parse::<usize>().map_err(|_| format!("Invalid {} output device selection. Refresh the device list and select it again.", role))?;
-        let devices = host.output_devices().map_err(|e| format!("Could not enumerate audio output devices: {}", e))?;
-        return devices.enumerate().find_map(|(device_index, device)| (device_index == index).then_some(device))
-            .ok_or_else(|| format!("The selected {} output device is no longer available. Refresh the audio device list and select an available endpoint.", role));
+        #[cfg(target_os = "android")]
+        {
+            let port_id = raw_id.strip_prefix("android:").and_then(|id| id.parse::<i32>().ok());
+            return android_audio_outputs(host)?.into_iter()
+                .find_map(|(port, device, _)| (Some(port.id) == port_id).then_some(device))
+                .ok_or_else(|| format!("The selected {} output is unavailable. Select a connected output in Preferences.", role));
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let index = raw_id.parse::<usize>().map_err(|_| format!("Invalid {} output device selection. Refresh the device list and select it again.", role))?;
+            let devices = host.output_devices().map_err(|e| format!("Could not enumerate audio output devices: {}", e))?;
+            return devices.enumerate().find_map(|(device_index, device)| (device_index == index).then_some(device))
+                .ok_or_else(|| format!("The selected {} output device is no longer available. Refresh the audio device list and select an available endpoint.", role));
+        }
     }
     if role == "Main" {
         host.default_output_device().ok_or_else(|| "No default audio output device is available.".to_string())
@@ -2170,6 +2215,13 @@ impl FluidSynthEngine {
         let frames = (self.render_sample_rate as usize * 120 / 1000).max(1);
         self.sync_test_remaining.store(frames, Ordering::Release);
         Ok(())
+    }
+
+    pub fn audio_render_progress(&self) -> (u64, Option<u64>) {
+        let main = self.metronome_rendered_frames.load(Ordering::Relaxed);
+        let monitor = self.monitor_device_id.as_ref()
+            .map(|_| self.monitor_ring.output_frames.load(Ordering::Relaxed));
+        (main, monitor)
     }
 
     /// Master level plus independent output gain in dB. The final gain is clamped
