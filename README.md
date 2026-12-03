@@ -9,6 +9,7 @@ GNSynth is a SoundFont-based MIDI player and live mixer for Windows and Android.
 - Mix MIDI channels with mute, solo, per-channel SoundFont and preset selection, and a separate monitor mix.
 - Play through the internal FluidSynth engine or route MIDI to external devices, including over Wi-Fi.
 - Control playback from a browser on the same local network with LAN Web Control.
+- Android checks for stable updates on startup. Open Preferences → General to check again or download an available update.
 
 ## Develop on Windows
 
@@ -32,6 +33,8 @@ npm.cmd run tauri -- android build --debug --apk --target aarch64
 ```
 
 You can import your own MIDI folder or ZIP archive in the app. To use the optional built-in Android starter library, place your local copy at `src-tauri/gen/android/app/src/main/assets/midi/starter-library.zip` before building. Git ignores this archive.
+
+Publish production Android builds as version tags such as `v1.0.0`. Attach the signed ARM64 build as `GNSynth-android-arm64.apk` so the in-app check can identify Android releases. Sign every public APK with the same release key so existing installs can update in place.
 
 ## Third-party notices
 

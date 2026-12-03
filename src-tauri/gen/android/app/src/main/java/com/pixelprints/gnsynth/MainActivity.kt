@@ -1,6 +1,7 @@
 package com.pixelprints.gnsynth
 
 import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.database.Cursor
 import android.content.Context
 import android.content.pm.PackageManager
@@ -13,6 +14,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -203,6 +205,8 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     pickerWebView = webView
+    // Keep labels at their CSS sizes so they fit inside the app's controls.
+    webView.settings.textZoom = 100
     webView.isVerticalScrollBarEnabled = false
     webView.isHorizontalScrollBarEnabled = false
     webView.addJavascriptInterface(AndroidPickerBridge(), "GNSynthAndroid")
@@ -212,6 +216,17 @@ class MainActivity : TauriActivity() {
   }
 
   inner class AndroidPickerBridge {
+    @JavascriptInterface
+    fun openReleasePage() {
+      runOnUiThread {
+        try {
+          startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/gnomera40/GNSynth/releases/latest")))
+        } catch (_: ActivityNotFoundException) {
+          Toast.makeText(this@MainActivity, "No browser is available to open GitHub.", Toast.LENGTH_SHORT).show()
+        }
+      }
+    }
+
     @JavascriptInterface
     fun isAlphaDiagnosticsAvailable(): Boolean = alphaDiagnostics.isAvailable()
 

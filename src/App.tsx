@@ -1,9 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type CSSProperties, type ComponentPropsWithoutRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import Icon from "./Icon";
+import { checkAndroidUpdate } from "./androidUpdates";
 const logo = new URL("../logo.png", import.meta.url).href;
 const fullscreenPreferenceKey = "pixel-synth-fullscreen";
 
@@ -142,6 +144,7 @@ type AndroidRequestMethod = AndroidPickerMethod | "requestLocalNetworkAccess" | 
 type AndroidVirtualMidiBridge = {
 };
 type AndroidDisplayBridge = {
+  openReleasePage: () => void;
   getStatusBarHidden: () => boolean;
   setStatusBarHidden: (hidden: boolean) => void;
   refreshStatusBarOverlap: () => void;
@@ -778,6 +781,31 @@ export default function App() {
   }, [message, toastEnabled, showToast]);
 
   const [startupLoading, setStartupLoading] = useState(true);
+  const [installedVersion, setInstalledVersion] = useState("");
+  const [availableUpdate, setAvailableUpdate] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState("");
+  const updateCheckInProgress = useRef(false);
+  const checkForUpdates = useCallback(async (automatic = false) => {
+    if (updateCheckInProgress.current) return;
+    updateCheckInProgress.current = true;
+    setUpdateStatus("Checking for updates…");
+    try {
+      const version = await getVersion();
+      setInstalledVersion(version);
+      const update = await checkAndroidUpdate(version);
+      setAvailableUpdate(update);
+      setUpdateStatus(update ? `Version ${update} is available.` : "You’re up to date.");
+      if (automatic && update) showToast(`GNSynth ${update} is available. Open Preferences → General to download it.`);
+    } catch {
+      setUpdateStatus("Could not check for updates. Try again later.");
+    } finally {
+      updateCheckInProgress.current = false;
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (window.GNSynthAndroid && !startupLoading) void checkForUpdates(true);
+  }, [checkForUpdates, startupLoading]);
   const [startupStep, setStartupStep] = useState("Starting up…");
   const [playbackStopped, setPlaybackStopped] = useState(false);
   const [channels, setChannels] = useState<MixerChannel[]>(defaultChannels);
@@ -3035,6 +3063,17 @@ export default function App() {
                       onChange={event => chooseAlphaDiagnostics(event.currentTarget.checked)} />
                   </label>}
                 </div>
+                {window.GNSynthAndroid && <div className="preferences-setting-card">
+                  <div><strong>App updates{installedVersion && ` · v${installedVersion}`}</strong>
+                    {updateStatus && <p role="status">{updateStatus}</p>}
+                  </div>
+                  <div className="midi-library-preferences-actions">
+                    <button type="button" className="btn" disabled={updateStatus === "Checking for updates…"}
+                      onClick={() => void checkForUpdates()}>Check for updates</button>
+                    {availableUpdate && <button type="button" className="btn"
+                      onClick={() => window.GNSynthAndroid?.openReleasePage()}>Download update</button>}
+                  </div>
+                </div>}
               </div>}
               {preferencesTab === "library" && <div className="preferences-panel">
                 <div className="preferences-panel-title"><div><h3>MIDI Song Library</h3></div><span className="preferences-count">{songs.length} SONGS</span></div>

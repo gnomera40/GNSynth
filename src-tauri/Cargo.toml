@@ -1,6 +1,6 @@
 [package]
 name = "pixel-synth"
-version = "0.6.7"
+version = "1.0.0"
 description = "Pixel Synth desktop MIDI synthesizer"
 authors = ["Pixel Synth"]
 edition = "2021"
