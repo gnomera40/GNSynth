@@ -438,7 +438,6 @@ button[data-icon-only] {
   width: .875rem;
   height: .875rem;
 }
-.song-library-label { text-transform: uppercase; }
 @media (orientation: portrait) and (max-width: 520px) {
   .mobile-primary-nav .song-library-trigger { flex-direction: column; gap: 2px; }
 }
@@ -532,6 +531,17 @@ button[data-icon-only] {
 :root[data-theme] .android-app .mobile-primary-nav .top-song-library.is-open .song-library-trigger {
   border-color: transparent !important;
   box-shadow: none;
+}
+
+:root[data-theme] .app-shell .mobile-primary-nav > .top-song-library > .song-library-trigger {
+  justify-content: center;
+  border-color: #ed8627 !important;
+  background: #ed8627 !important;
+  color: #211305 !important;
+}
+
+:root[data-theme] .app-shell .mobile-primary-nav > .top-song-library > .song-library-trigger:is(:hover, [aria-expanded="true"]) {
+  background: #ff9f48 !important;
 }
 
 :root[data-theme] .android-app .top-song-menu .library-song {

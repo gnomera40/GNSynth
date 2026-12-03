@@ -2974,7 +2974,7 @@ export default function App() {
           setMobileDrawer("mixer");
         }}><Icon name="sliders-horizontal" /><span className="landscape-nav-label">Mixer</span></button>
         <div ref={songLibraryRef} className={`top-song-library ${songLibraryOpen ? "is-open" : ""}`}>
-          <button type="button" className="song-library-trigger" aria-label="Song Library" aria-expanded={songLibraryOpen} onClick={() => setSongLibraryOpen(open => !open)}><Icon name="music" /><span className="song-library-label">Song Library</span></button>
+          <button type="button" className="song-library-trigger" aria-label="Song Library" title="Song Library" aria-expanded={songLibraryOpen} onClick={() => setSongLibraryOpen(open => !open)}><Icon name="music" /></button>
           <div className={`top-song-menu ${songLibraryOpen ? "is-open" : "is-closed"}`} aria-hidden={!songLibraryOpen} inert={!songLibraryOpen}>
             <div className="top-library-toolbar">
               <input ref={songSearchRef} className="library-search" aria-label="Search song number or title" value={songSearch} onChange={e => setSongSearch(e.target.value)} placeholder="Search song number or title…"/>
@@ -3063,17 +3063,20 @@ export default function App() {
                       onChange={event => chooseAlphaDiagnostics(event.currentTarget.checked)} />
                   </label>}
                 </div>
-                {window.GNSynthAndroid && <div className="preferences-setting-card">
-                  <div><strong>App updates{installedVersion && ` · v${installedVersion}`}</strong>
+                {window.GNSynthAndroid && <section className="app-updates-card" aria-labelledby="app-updates-title">
+                  <Icon name="download" className="app-updates-icon" />
+                  <div className="app-updates-details">
+                    <h4 id="app-updates-title">App updates</h4>
+                    {installedVersion && <span>Installed version {installedVersion}</span>}
                     {updateStatus && <p role="status">{updateStatus}</p>}
                   </div>
-                  <div className="midi-library-preferences-actions">
+                  <div className="app-updates-actions">
                     <button type="button" className="btn" disabled={updateStatus === "Checking for updates…"}
                       onClick={() => void checkForUpdates()}>Check for updates</button>
-                    {availableUpdate && <button type="button" className="btn"
+                    {availableUpdate && <button type="button" className="btn btn-primary"
                       onClick={() => window.GNSynthAndroid?.openReleasePage()}>Download update</button>}
                   </div>
-                </div>}
+                </section>}
               </div>}
               {preferencesTab === "library" && <div className="preferences-panel">
                 <div className="preferences-panel-title"><div><h3>MIDI Song Library</h3></div><span className="preferences-count">{songs.length} SONGS</span></div>

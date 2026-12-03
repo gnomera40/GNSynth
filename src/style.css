@@ -6616,6 +6616,43 @@ input.guarded-range { touch-action: pan-y; }
   border-bottom: 1px solid var(--line, rgba(128, 128, 128, .24));
 }
 .preferences-general-settings small { display: block; color: var(--muted, #8994a5); margin-top: 3px; }
+.app-updates-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  margin-block: 16px 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.app-updates-card .app-updates-icon {
+  box-sizing: border-box;
+  width: 36px;
+  height: 36px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--accent);
+}
+.app-updates-details h4 { margin: 0 0 4px; font-size: 14px; }
+.app-updates-details span { color: var(--muted); font-size: 12px; }
+.app-updates-details p { margin: 6px 0 0; font-size: 12px; line-height: 1.4; }
+.app-updates-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  grid-column: 1 / -1;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.preferences-window .app-updates-actions .btn {
+  margin: 0;
+  min-height: 38px;
+  max-width: 100%;
+  white-space: normal;
+}
 .played-songs-dialog {
   width: min(620px, calc(100% - 24px));
   max-height: calc(100dvh - 24px);
