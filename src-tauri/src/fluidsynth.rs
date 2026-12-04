@@ -1490,6 +1490,7 @@ pub struct FluidSynthEngine {
     metronome_volume: Arc<AtomicU32>,
     peak_readings: Arc<PeakReadings>,
     render_sample_rate: u32,
+    automatic_output: bool,
     main_device_id: Option<String>,
     monitor_device_id: Option<String>,
     player: *mut c_void,
@@ -1604,7 +1605,9 @@ impl Api {
 }
 
 impl FluidSynthEngine {
-    pub fn new(main_device_id: Option<&str>, monitor_device_id: Option<&str>) -> Result<Self, String> {
+    pub fn new(main_device_id: Option<&str>, monitor_device_id: Option<&str>, automatic_output: bool) -> Result<Self, String> {
+        let main_device_id = if automatic_output { None } else { main_device_id };
+        let monitor_device_id = if automatic_output { None } else { monitor_device_id };
         // Android and desktop now use the same dual-stream engine topology:
         // Main renders FluidSynth once; Monitor consumes the synchronized FIFO.
         // Device discovery/availability remains platform-backend dependent.
@@ -1704,7 +1707,7 @@ impl FluidSynthEngine {
             // A missing Main selection keeps the internal render clock alive on
             // Windows' default endpoint but outputs silence to that endpoint.
             let main_output_enabled = Arc::new(AtomicBool::new(
-                cfg!(target_os = "android")
+                automatic_output || cfg!(target_os = "android")
                     || main_device_id.filter(|id| !id.trim().is_empty()).is_some()
             ));
             let mut audio_context = Box::new(AudioCallbackContext {
@@ -1811,6 +1814,7 @@ impl FluidSynthEngine {
                 metronome_volume,
                 peak_readings,
                 render_sample_rate: output_sample_rate,
+                automatic_output,
                 main_device_id: main_device_id.filter(|id| !id.trim().is_empty()).map(str::to_owned),
                 monitor_device_id: monitor_selection.map(str::to_owned),
                 player: std::ptr::null_mut(),
@@ -2174,6 +2178,7 @@ impl FluidSynthEngine {
     /// The stock FluidSynth MIDI player can later send its own CC messages;
     /// the custom scheduler phase will make user mixer values authoritative.
     pub fn set_output_delays(&mut self, main_ms: u32, monitor_ms: u32) -> Result<(), String> {
+        let (main_ms, monitor_ms) = if self.automatic_output { (0, 0) } else { (main_ms, monitor_ms) };
         self.main_delay_ms.store(main_ms.min(1000), Ordering::Relaxed);
         self.monitor_delay_ms.store(monitor_ms.min(1000), Ordering::Relaxed);
         Ok(())
@@ -2229,8 +2234,9 @@ impl FluidSynthEngine {
     pub fn set_master_volume(&mut self, percent: u16, output_gain_db: f32) -> Result<(), String> {
         self.master_volume_percent = percent.min(300);
         self.output_gain_db = output_gain_db.clamp(-12.0, 12.0);
+        let gain_db = if self.automatic_output { 0.0 } else { self.output_gain_db };
         let linear = 0.2f32 * (self.master_volume_percent as f32 / 100.0)
-            * 10.0f32.powf(self.output_gain_db / 20.0);
+            * 10.0f32.powf(gain_db / 20.0);
         unsafe { (self.api.synth_set_gain)(self.synth, linear.clamp(0.0, 2.0)); }
         Ok(())
     }
@@ -2257,6 +2263,7 @@ impl FluidSynthEngine {
         &mut self,
         main_device_id: Option<&str>,
         monitor_device_id: Option<&str>,
+        automatic_output: bool,
     ) -> Result<String, String> {
         // Reuse the existing transactional endpoint switch on Android too.
         // Replacement streams are opened before the current streams are paused,
@@ -2265,11 +2272,11 @@ impl FluidSynthEngine {
         let normalize = |id: Option<&str>| {
             id.filter(|value| !value.trim().is_empty()).map(|value| value.trim().to_owned())
         };
-        let next_main_id = normalize(main_device_id);
-        let next_monitor_id = normalize(monitor_device_id);
+        let next_main_id = if automatic_output { None } else { normalize(main_device_id) };
+        let next_monitor_id = if automatic_output { None } else { normalize(monitor_device_id) };
         let main_changed = next_main_id != self.main_device_id;
         let monitor_changed = next_monitor_id != self.monitor_device_id;
-        if !main_changed && !monitor_changed {
+        if !main_changed && !monitor_changed && automatic_output == self.automatic_output {
             return Ok("Selected audio devices are already active.".into());
         }
 
@@ -2382,14 +2389,32 @@ impl FluidSynthEngine {
         if main_changed {
             self.audio_stream = replacement_main;
             self.main_device_id = next_main_id;
-            self.main_output_enabled.store(self.main_device_id.is_some(), Ordering::Relaxed);
         }
         if monitor_changed {
             self.monitor_stream = replacement_monitor;
             self.monitor_device_id = next_monitor_id;
         }
 
-        let main_label = self.main_device_id.as_deref().unwrap_or("Not selected (silent render clock)");
+        let mode_changed = self.automatic_output != automatic_output;
+        self.automatic_output = automatic_output;
+        if main_changed || mode_changed {
+            self.main_output_enabled.store(
+                automatic_output || self.main_device_id.is_some() || (mode_changed && cfg!(target_os = "android")),
+                Ordering::Relaxed,
+            );
+        }
+        if mode_changed {
+            self.set_master_volume(self.master_volume_percent, self.output_gain_db)?;
+        }
+        if automatic_output {
+            return Ok("Audio output follows the system media device.".into());
+        }
+        let default_main_label = if self.main_output_enabled.load(Ordering::Relaxed) {
+            "System default"
+        } else {
+            "Not selected (silent render clock)"
+        };
+        let main_label = self.main_device_id.as_deref().unwrap_or(default_main_label);
         let monitor_label = self.monitor_device_id.as_deref().unwrap_or("disabled");
         Ok(format!("Audio devices switched live. Main: {}; Monitor: {}.", main_label, monitor_label))
     }

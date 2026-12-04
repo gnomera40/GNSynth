@@ -1444,15 +1444,20 @@ fn play_output_sync_test(state: State<'_, AppState>) -> Result<String, String> {
 fn set_audio_output_devices(
     main_device_id: Option<String>,
     monitor_device_id: Option<String>,
+    automatic_output: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let mut slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
     let engine = slot.as_mut().ok_or("Initialize the audio engine before changing output devices.")?;
-    engine.set_output_devices(main_device_id.as_deref(), monitor_device_id.as_deref())
+    let main_delay = *state.main_output_delay_ms.lock().map_err(|_| "Main delay setting lock poisoned".to_string())?;
+    let monitor_delay = *state.monitor_output_delay_ms.lock().map_err(|_| "Monitor delay setting lock poisoned".to_string())?;
+    let message = engine.set_output_devices(main_device_id.as_deref(), monitor_device_id.as_deref(), automatic_output.unwrap_or(false))?;
+    engine.set_output_delays(main_delay, monitor_delay)?;
+    Ok(message)
 }
 
 #[tauri::command]
-fn reset_audio_engine(main_device_id: Option<String>, monitor_device_id: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
+fn reset_audio_engine(main_device_id: Option<String>, monitor_device_id: Option<String>, automatic_output: Option<bool>, state: State<'_, AppState>) -> Result<String, String> {
     let mut slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
     state.playing.store(false, Ordering::Release);
     update_play_duration(&state.db, &state.active_play, true);
@@ -1464,7 +1469,7 @@ fn reset_audio_engine(main_device_id: Option<String>, monitor_device_id: Option<
     // synth/settings and callback context are released.
     *slot = None;
 
-    let mut engine = FluidSynthEngine::new(main_device_id.as_deref(), monitor_device_id.as_deref())?;
+    let mut engine = FluidSynthEngine::new(main_device_id.as_deref(), monitor_device_id.as_deref(), automatic_output.unwrap_or(false))?;
     let master_volume = *state.master_volume.lock().map_err(|_| "Master volume lock poisoned".to_string())?;
     let output_gain_db = *state.output_gain_db.lock().map_err(|_| "Output gain lock poisoned".to_string())?;
     let main_delay = *state.main_output_delay_ms.lock().map_err(|_| "Main delay setting lock poisoned".to_string())?;
@@ -1480,10 +1485,10 @@ fn reset_audio_engine(main_device_id: Option<String>, monitor_device_id: Option<
 }
 
 #[tauri::command]
-fn engine_initialize(main_device_id: Option<String>, monitor_device_id: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
+fn engine_initialize(main_device_id: Option<String>, monitor_device_id: Option<String>, automatic_output: Option<bool>, state: State<'_, AppState>) -> Result<String, String> {
     let mut slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
     if slot.is_some() { return Ok("Audio engine is already initialized.".into()); }
-    let mut engine = FluidSynthEngine::new(main_device_id.as_deref(), monitor_device_id.as_deref())?;
+    let mut engine = FluidSynthEngine::new(main_device_id.as_deref(), monitor_device_id.as_deref(), automatic_output.unwrap_or(false))?;
     let master_volume = *state.master_volume.lock().map_err(|_| "Master volume lock poisoned".to_string())?;
     let output_gain_db = *state.output_gain_db.lock().map_err(|_| "Output gain lock poisoned".to_string())?;
     let main_delay = *state.main_output_delay_ms.lock().map_err(|_| "Main delay setting lock poisoned".to_string())?;
@@ -1494,7 +1499,7 @@ fn engine_initialize(main_device_id: Option<String>, monitor_device_id: Option<S
     let restored = restore_soundfont_library(&state, &mut engine)?;
     *state.soundfonts.lock().map_err(|_| "SoundFont list lock poisoned".to_string())? = restored.clone();
     *slot = Some(engine);
-    Ok(format!("FluidSynth initialized using Windows WASAPI output. Restored {} SoundFont(s).", restored.len()))
+    Ok(format!("FluidSynth audio engine initialized. Restored {} SoundFont(s).", restored.len()))
 }
 
 fn restore_soundfont_library(state: &AppState, engine: &mut FluidSynthEngine) -> Result<Vec<SoundFontEntry>, String> {

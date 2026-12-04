@@ -9,7 +9,7 @@ GNSynth is a SoundFont-based MIDI player and live mixer for Windows and Android.
 - Mix MIDI channels with mute, solo, per-channel SoundFont and preset selection, and a separate monitor mix.
 - Play through the internal FluidSynth engine or route MIDI to external devices, including over Wi-Fi.
 - Control playback from a browser on the same local network with LAN Web Control.
-- Android checks for stable updates on startup. Open Preferences → General to check again or download an available update.
+- Android checks GitHub for stable updates on startup and periodically while the app is open. It downloads the APK, reuses a verified cached copy when available, and opens Android’s installation prompt. Use Preferences → General to check again or reopen the installer.
 
 ## Develop on Windows
 

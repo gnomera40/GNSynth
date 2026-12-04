@@ -1,7 +1,7 @@
 package com.pixelprints.gnsynth
 
 import android.content.Intent
-import android.content.ActivityNotFoundException
+import android.app.AlertDialog
 import android.database.Cursor
 import android.content.Context
 import android.content.pm.PackageManager
@@ -14,7 +14,6 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
-import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +21,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -35,6 +35,55 @@ import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
+  private val appUpdateExecutor = Executors.newSingleThreadExecutor()
+  private var pendingAppUpdate: Pair<String, File>? = null
+  private val appUpdateSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+    val (callbackId, apk) = pendingAppUpdate ?: return@registerForActivityResult
+    pendingAppUpdate = null
+    if (canInstallAppUpdate()) launchAppInstaller(callbackId, apk)
+    else sendPickerResult(callbackId, "dismissed", null)
+  }
+
+  private fun canInstallAppUpdate(): Boolean =
+    Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()
+
+  private fun launchAppInstaller(callbackId: String, apk: File) {
+    try {
+      if (!apk.isFile) throw IOException("The APK was removed from the cache. Download it again.")
+      startActivity(AndroidAppUpdate.installer(this, apk))
+      sendPickerResult(callbackId, "prompted", null)
+    } catch (error: Exception) {
+      sendPickerResult(callbackId, null, error.message ?: "Could not open the Android installer.")
+    }
+  }
+
+  private fun promptAppUpdate(callbackId: String, apk: File, version: String) {
+    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+      sendPickerResult(callbackId, "ready", null)
+      return
+    }
+    if (canInstallAppUpdate()) {
+      launchAppInstaller(callbackId, apk)
+      return
+    }
+    val dismiss = { sendPickerResult(callbackId, "dismissed", null) }
+    AlertDialog.Builder(this)
+      .setTitle("Install GNSynth $version")
+      .setMessage("Allow GNSynth to install updates in Android settings, then confirm installation.")
+      .setNegativeButton("Later") { _, _ -> dismiss() }
+      .setOnCancelListener { dismiss() }
+      .setPositiveButton("Open settings") { _, _ ->
+        pendingAppUpdate = callbackId to apk
+        try {
+          appUpdateSettings.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+        } catch (error: Exception) {
+          pendingAppUpdate = null
+          sendPickerResult(callbackId, null, error.message ?: "Could not open Android install settings.")
+        }
+      }
+      .show()
+  }
+
   private val alphaDiagnostics by lazy { AlphaDiagnostics(applicationContext) }
   private val localNetworkPermission = "android.permission.ACCESS_LOCAL_NETWORK"
   private var pendingLocalNetworkCallback: String? = null
@@ -225,12 +274,13 @@ class MainActivity : TauriActivity() {
 
   inner class AndroidPickerBridge {
     @JavascriptInterface
-    fun openReleasePage() {
-      runOnUiThread {
+    fun installUpdate(callbackId: String, tag: String, assetId: Long, size: Long, digest: String) {
+      appUpdateExecutor.execute {
         try {
-          startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/gnomera40/GNSynth/releases/latest")))
-        } catch (_: ActivityNotFoundException) {
-          Toast.makeText(this@MainActivity, "No browser is available to open GitHub.", Toast.LENGTH_SHORT).show()
+          val apk = AndroidAppUpdate.prepare(applicationContext, tag, assetId, size, digest)
+          runOnUiThread { promptAppUpdate(callbackId, apk, tag.removePrefix("v")) }
+        } catch (error: Exception) {
+          sendPickerResult(callbackId, null, error.message ?: "Could not prepare the APK.")
         }
       }
     }
@@ -660,6 +710,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    appUpdateExecutor.shutdown()
     starterLibraryDownload.get()?.set(true)
     starterLibraryExecutor.shutdown()
     pickerExecutor.shutdown()

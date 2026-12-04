@@ -5,7 +5,7 @@ import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import Icon from "./Icon";
-import { checkAndroidUpdate } from "./androidUpdates";
+import { checkAndroidUpdate, type AndroidUpdate } from "./androidUpdates";
 const logo = new URL("./assets/logo.webp", import.meta.url).href;
 const fullscreenPreferenceKey = "pixel-synth-fullscreen";
 
@@ -144,7 +144,6 @@ type AndroidRequestMethod = AndroidPickerMethod | "requestLocalNetworkAccess" | 
 type AndroidVirtualMidiBridge = {
 };
 type AndroidDisplayBridge = {
-  openReleasePage: () => void;
   getStatusBarHidden: () => boolean;
   setStatusBarHidden: (hidden: boolean) => void;
   refreshStatusBarOverlap: () => void;
@@ -170,6 +169,7 @@ declare global {
   interface Window {
     GNSynthAndroid?: Record<AndroidRequestMethod, (callbackId: string) => void> & AndroidVirtualMidiBridge & AndroidDisplayBridge & AndroidAlphaDiagnosticsBridge & {
       cancelStarterLibraryDownload: () => void;
+      installUpdate: (callbackId: string, tag: string, assetId: number, size: number, digest: string) => void;
     };
     __gnsynthAndroidPickerResult?: (result: AndroidPickerResult) => void;
     __gnsynthStarterLibraryProgress?: (percent: number) => void;
@@ -194,13 +194,19 @@ if (typeof window !== "undefined") {
 }
 
 function requestAndroidPicker(method: AndroidRequestMethod): Promise<string | null> {
+  return requestAndroidResult((bridge, callbackId) => bridge[method](callbackId));
+}
+
+function requestAndroidResult(
+  request: (bridge: NonNullable<Window["GNSynthAndroid"]>, callbackId: string) => void,
+): Promise<string | null> {
   const bridge = typeof window !== "undefined" ? window.GNSynthAndroid : undefined;
   if (!bridge) return Promise.reject(new Error("The native Android picker bridge is not available."));
   const callbackId = `gnsynth-picker-${Date.now()}-${++androidPickerSequence}`;
   return new Promise((resolve, reject) => {
     androidPickerPending.set(callbackId, { resolve, reject });
     try {
-      bridge[method](callbackId);
+      request(bridge, callbackId);
     } catch (error) {
       androidPickerPending.delete(callbackId);
       reject(error instanceof Error ? error : new Error(String(error)));
@@ -209,6 +215,7 @@ function requestAndroidPicker(method: AndroidRequestMethod): Promise<string | nu
 }
 
 type EngineInfo = { initialized: boolean; soundfont_id: number | null; midi_loaded: boolean };
+type AudioOutputMode = "automatic" | "advanced";
 type AudioRouting = { main: string; monitor: string };
 type AudioRenderProgress = [main: number, monitor: number | null] | null;
 
@@ -694,11 +701,14 @@ export default function App() {
   }, []);
   const [mainDeviceId, setMainDeviceId] = useState(() => localStorage.getItem("pixel-synth-main-output") ?? "");
   const [monitorDeviceId, setMonitorDeviceId] = useState(() => localStorage.getItem("pixel-synth-monitor-output") ?? "");
+  const [audioOutputMode, setAudioOutputMode] = useState<AudioOutputMode>(() =>
+    localStorage.getItem("pixel-synth-audio-output-mode") === "advanced" ? "advanced" : "automatic");
+  const advancedAudio = audioOutputMode === "advanced";
   const [audioDeviceError, setAudioDeviceError] = useState("");
   const [audioDeviceApplying, setAudioDeviceApplying] = useState(false);
   const audioRefreshDialogRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    if (!window.GNSynthAndroid || !preferencesOpen || preferencesTab !== "audio" || audioDeviceApplying) return;
+    if (!advancedAudio || !window.GNSynthAndroid || !preferencesOpen || preferencesTab !== "audio" || audioDeviceApplying) return;
     let active = true;
     let timer: number;
     async function updateOutputs() {
@@ -713,7 +723,7 @@ export default function App() {
     }
     void updateOutputs();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [preferencesOpen, preferencesTab, audioDeviceApplying]);
+  }, [advancedAudio, preferencesOpen, preferencesTab, audioDeviceApplying]);
   const [mainOutputDelayMs, setMainOutputDelayMs] = useState(0);
   const [monitorOutputDelayMs, setMonitorOutputDelayMs] = useState(0);
   const [midiTimingTrimMs, setMidiTimingTrimMs] = useState(0);
@@ -745,11 +755,11 @@ export default function App() {
   const [monitorModeEnabled, setMonitorModeEnabled] = useState(() => localStorage.getItem("pixel-synth-monitor-mode") !== "false");
   const [metronomeEnabled, setMetronomeEnabled] = useState(() => localStorage.getItem("pixel-synth-monitor-metronome") === "true");
   const [metronomeVolume, setMetronomeVolume] = useState(() => { const saved = Number(localStorage.getItem("pixel-synth-monitor-metronome-volume")); return Number.isFinite(saved) ? Math.min(100, Math.max(0, saved)) : 65; });
-  const metronomeEnabledRef = useRef(metronomeEnabled);
+  const metronomeEnabledRef = useRef(advancedAudio && metronomeEnabled);
   const metronomeSchedulerEnabledRef = useRef(false);
   const beatAdvanceRef = useRef(0);
   useEffect(() => { beatAdvanceRef.current = beatAdvanceMs; }, [beatAdvanceMs]);
-  useEffect(() => { metronomeEnabledRef.current = metronomeEnabled; localStorage.setItem("pixel-synth-monitor-metronome", String(metronomeEnabled)); }, [metronomeEnabled]);
+  useEffect(() => { metronomeEnabledRef.current = advancedAudio && metronomeEnabled; localStorage.setItem("pixel-synth-monitor-metronome", String(metronomeEnabled)); }, [advancedAudio, metronomeEnabled]);
   const [outputDelaysReady, setOutputDelaysReady] = useState(false);
   const audioDeviceDesiredRef = useRef({
     main: localStorage.getItem("pixel-synth-main-output") ?? "",
@@ -842,30 +852,64 @@ export default function App() {
     });
   }, [alphaDiagnosticsNoticePending, downloadStarterLibrary, showToast, starterLibraryInstalled, startupLoading]);
   const [installedVersion, setInstalledVersion] = useState("");
-  const [availableUpdate, setAvailableUpdate] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<AndroidUpdate | null>(null);
   const [updateStatus, setUpdateStatus] = useState("");
+  const [updating, setUpdating] = useState(false);
   const updateCheckInProgress = useRef(false);
-  const checkForUpdates = useCallback(async (automatic = false) => {
+  const lastUpdateCheck = useRef(0);
+  const promptedUpdate = useRef<number | null>(null);
+  const installUpdate = useCallback(async (knownUpdate?: AndroidUpdate, automatic = false) => {
     if (updateCheckInProgress.current) return;
     updateCheckInProgress.current = true;
-    setUpdateStatus("Checking for updates…");
+    setUpdating(true);
     try {
-      const version = await getVersion();
-      setInstalledVersion(version);
-      const update = await checkAndroidUpdate(version);
-      setAvailableUpdate(update);
-      setUpdateStatus(update ? `Version ${update} is available.` : "You’re up to date.");
-      if (automatic && update) showToast(`GNSynth ${update} is available. Open Preferences → General to download it.`);
-    } catch {
-      setUpdateStatus("Could not check for updates. Try again later.");
+      let update = knownUpdate;
+      if (!update) {
+        lastUpdateCheck.current = Date.now();
+        setUpdateStatus("Checking for updates…");
+        const version = await getVersion();
+        setInstalledVersion(version);
+        update = (await checkAndroidUpdate(version)) ?? undefined;
+        setAvailableUpdate(update ?? null);
+        if (!update) {
+          setUpdateStatus("You’re up to date.");
+          return;
+        }
+      }
+      const { assetId, version, tag, size, digest } = update;
+      if (automatic && promptedUpdate.current === assetId) {
+        setUpdateStatus(`Version ${version} is ready to install.`);
+        return;
+      }
+      setUpdateStatus(`Preparing version ${version}…`);
+      const result = await requestAndroidResult((bridge, callbackId) =>
+        bridge.installUpdate(callbackId, tag, assetId, size, digest));
+      if (result !== "ready") promptedUpdate.current = assetId;
+      else lastUpdateCheck.current = 0;
+      setUpdateStatus(`Version ${version} is ready to install.`);
+    } catch (error) {
+      setUpdateStatus(error instanceof Error ? error.message : "Could not prepare the update. Try again later.");
     } finally {
       updateCheckInProgress.current = false;
+      setUpdating(false);
     }
-  }, [showToast]);
+  }, []);
 
   useEffect(() => {
-    if (window.GNSynthAndroid && !startupLoading) void checkForUpdates(true);
-  }, [checkForUpdates, startupLoading]);
+    if (!window.GNSynthAndroid || startupLoading || alphaDiagnosticsNoticePending) return;
+    const check = () => {
+      if (!document.hidden && Date.now() - lastUpdateCheck.current >= 5 * 60_000) {
+        void installUpdate(undefined, true);
+      }
+    };
+    check();
+    const interval = window.setInterval(check, 15 * 60_000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [alphaDiagnosticsNoticePending, installUpdate, startupLoading]);
   const [startupStep, setStartupStep] = useState("Starting up…");
   const [playbackStopped, setPlaybackStopped] = useState(false);
   const [channels, setChannels] = useState<MixerChannel[]>(defaultChannels);
@@ -960,16 +1004,16 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("pixel-synth-main-output-percent", String(mainOutputPercent));
     localStorage.setItem("pixel-synth-monitor-output-percent", String(monitorOutputPercent));
-    if (info.initialized) void invoke("set_output_bus_volumes", { mainPercent: mainOutputPercent, monitorPercent: monitorOutputPercent }).catch(error => setMessage(`Output level could not be applied: ${String(error)}`));
-  }, [mainOutputPercent, monitorOutputPercent, info.initialized]);
+    if (info.initialized) void invoke("set_output_bus_volumes", { mainPercent: advancedAudio ? mainOutputPercent : 100, monitorPercent: monitorOutputPercent }).catch(error => setMessage(`Output level could not be applied: ${String(error)}`));
+  }, [advancedAudio, mainOutputPercent, monitorOutputPercent, info.initialized]);
   useEffect(() => {
     localStorage.setItem("pixel-synth-monitor-mode", String(monitorModeEnabled));
     if (info.initialized) void invoke("set_monitor_mode_enabled", { enabled: monitorModeEnabled }).catch(error => setMessage(`Monitor mode could not be applied: ${String(error)}`));
   }, [monitorModeEnabled, info.initialized]);
   useEffect(() => {
     localStorage.setItem("pixel-synth-monitor-metronome-volume", String(metronomeVolume));
-    if (info.initialized) void invoke("set_monitor_metronome", { enabled: metronomeEnabled, volume: metronomeVolume / 100 }).catch(() => {});
-  }, [metronomeEnabled, metronomeVolume, info.initialized]);
+    if (info.initialized) void invoke("set_monitor_metronome", { enabled: advancedAudio && metronomeEnabled, volume: metronomeVolume / 100 }).catch(() => {});
+  }, [advancedAudio, metronomeEnabled, metronomeVolume, info.initialized]);
   const [profileState, setProfileState] = useState("No song profile loaded");
   const [lyricsFontSize, setLyricsFontSize] = useState(36);
   const [lyrics, setLyrics] = useState<LiveLyrics>({
@@ -1157,8 +1201,8 @@ export default function App() {
     localStorage.setItem("pixel-synth-monitor-output", next.monitor);
   }
 
-  function queueAudioDeviceChange(next: AudioRouting) {
-    saveAudioRouting(next);
+  function queueAudioDeviceChange(next: AudioRouting, mode = audioOutputMode, notice = "") {
+    if (mode === "advanced") saveAudioRouting(next);
     const sequence = ++audioDeviceApplySequenceRef.current;
     setAudioDeviceApplying(true);
     setAudioDeviceError("");
@@ -1166,18 +1210,21 @@ export default function App() {
     const apply = async () => {
       try {
         const result = await invoke<string>("set_audio_output_devices", {
+          automaticOutput: mode === "automatic",
           mainDeviceId: next.main || null,
           monitorDeviceId: next.monitor || null,
         });
         audioDeviceAppliedRef.current = next;
         if (sequence === audioDeviceApplySequenceRef.current) {
+          setAudioOutputMode(mode);
+          localStorage.setItem("pixel-synth-audio-output-mode", mode);
           setAudioDeviceError("");
-          setMessage(result);
+          setMessage(notice || result);
         }
       } catch (error) {
         if (sequence === audioDeviceApplySequenceRef.current) {
           const previous = audioDeviceAppliedRef.current;
-          saveAudioRouting(previous);
+          if (mode === "advanced") saveAudioRouting(previous);
           setAudioDeviceError(String(error));
           setMessage(`Audio device switch failed. ${String(error)}`);
         }
@@ -1190,6 +1237,37 @@ export default function App() {
       .finally(() => {
         if (sequence === audioDeviceApplySequenceRef.current) setAudioDeviceApplying(false);
       });
+  }
+
+  async function chooseAudioOutputMode(mode: AudioOutputMode) {
+    if (mode === audioOutputMode) return;
+    let routing = audioDeviceDesiredRef.current;
+    let notice = "";
+    if (mode === "advanced") {
+      setAudioDeviceApplying(true);
+      const { mainDeviceId, monitorDeviceId, devices } = await refreshAudioDevices(true);
+      routing = { main: mainDeviceId, monitor: monitorDeviceId };
+      if (devices) {
+        const available = (id: string) => !id || devices.some(device => device.id === id);
+        if (!available(routing.main)) {
+          routing.main = devices.find(device => device.isDefault)?.id ?? devices[0]?.id ?? "";
+          notice = "The saved Main output is unavailable. Advanced is using the default available output.";
+        }
+        if (!available(routing.monitor)) {
+          routing.monitor = "";
+          notice += `${notice ? " " : ""}The saved Monitor output is unavailable. Select a connected Monitor output in Preferences.`;
+        }
+      }
+    }
+    if (audioEngineReadyRef.current) {
+      queueAudioDeviceChange(routing, mode, notice);
+    } else {
+      if (mode === "advanced") saveAudioRouting(routing);
+      setAudioOutputMode(mode);
+      localStorage.setItem("pixel-synth-audio-output-mode", mode);
+      setAudioDeviceApplying(false);
+      if (notice) setMessage(notice);
+    }
   }
 
   async function refreshMidiOutputDevices() {
@@ -1237,7 +1315,7 @@ export default function App() {
     catch (error) { setMessage(`MIDI timing could not be saved: ${String(error)}`); }
   }
 
-  async function refreshAudioDevices(): Promise<{ mainDeviceId: string; monitorDeviceId: string }> {
+  async function refreshAudioDevices(preview = false): Promise<{ mainDeviceId: string; monitorDeviceId: string; devices: AudioOutputDevice[] | null }> {
     try {
       const devices = await invoke<AudioOutputDevice[]>("list_audio_output_devices");
       setAudioDevices(devices);
@@ -1252,17 +1330,20 @@ export default function App() {
       const nextMonitor = migrateOutputId(savedMonitor);
       const previous = audioDeviceDesiredRef.current;
       const next = { main: nextMain, monitor: nextMonitor };
-      if (audioEngineReadyRef.current && (previous.main !== next.main || previous.monitor !== next.monitor)) {
-        queueAudioDeviceChange(next);
-      } else if (savedMain !== null || defaultDevice) {
-        saveAudioRouting(next);
+      if (!preview) {
+        if (audioEngineReadyRef.current && (previous.main !== next.main || previous.monitor !== next.monitor)) {
+          queueAudioDeviceChange(next);
+        } else if (savedMain !== null || defaultDevice) {
+          saveAudioRouting(next);
+        }
       }
-      return { mainDeviceId: nextMain, monitorDeviceId: nextMonitor };
+      return { mainDeviceId: nextMain, monitorDeviceId: nextMonitor, devices };
     } catch (error) {
       setAudioDeviceError(String(error));
       return {
         mainDeviceId: localStorage.getItem("pixel-synth-main-output") ?? "",
         monitorDeviceId: localStorage.getItem("pixel-synth-monitor-output") ?? "",
+        devices: null,
       };
     }
   }
@@ -1313,6 +1394,7 @@ export default function App() {
     try {
       const desiredRouting = { ...audioDeviceDesiredRef.current };
       const result = await invoke<string>("engine_initialize", {
+        automaticOutput: !advancedAudio,
         mainDeviceId: desiredRouting.main || null,
         monitorDeviceId: desiredRouting.monitor || null,
       });
@@ -1323,6 +1405,7 @@ export default function App() {
       if (latestRouting.main !== desiredRouting.main || latestRouting.monitor !== desiredRouting.monitor) {
         try {
           startupMessage = await invoke<string>("set_audio_output_devices", {
+            automaticOutput: !advancedAudio,
             mainDeviceId: latestRouting.main || null,
             monitorDeviceId: latestRouting.monitor || null,
           });
@@ -1355,14 +1438,14 @@ export default function App() {
   async function rebuildAudioEngine(routing: AudioRouting) {
     audioEngineReadyRef.current = false;
     const result = await invoke<string>("reset_audio_engine", {
+      automaticOutput: !advancedAudio,
       mainDeviceId: routing.main || null,
       monitorDeviceId: routing.monitor || null,
     });
     audioEngineReadyRef.current = true;
     audioDeviceAppliedRef.current = routing;
-    saveAudioRouting(routing);
     await Promise.all([
-      invoke("set_output_bus_volumes", { mainPercent: mainOutputPercent, monitorPercent: monitorOutputPercent }),
+      invoke("set_output_bus_volumes", { mainPercent: advancedAudio ? mainOutputPercent : 100, monitorPercent: monitorOutputPercent }),
       invoke("set_monitor_mode_enabled", { enabled: monitorModeEnabled }),
     ]);
     const restoredSoundfonts = await invoke<SoundFontEntry[]>("list_soundfonts");
@@ -2584,8 +2667,11 @@ export default function App() {
         setStartupStep("Initializing audio engine…");
         audioStarted = performance.now();
         audio = "failed";
-        const routing = await refreshAudioDevices();
-        const result = await invoke<string>("engine_initialize", routing);
+        const routing = advancedAudio ? await refreshAudioDevices() : {
+          mainDeviceId: audioDeviceDesiredRef.current.main,
+          monitorDeviceId: audioDeviceDesiredRef.current.monitor,
+        };
+        const result = await invoke<string>("engine_initialize", { mainDeviceId: routing.mainDeviceId, monitorDeviceId: routing.monitorDeviceId, automaticOutput: !advancedAudio });
         audio = "ok";
         audioMs = performance.now() - audioStarted;
         audioEngineReadyRef.current = true;
@@ -2595,6 +2681,7 @@ export default function App() {
         if (desiredDuringStartup.main !== routing.mainDeviceId || desiredDuringStartup.monitor !== routing.monitorDeviceId) {
           try {
             startupMessage = await invoke<string>("set_audio_output_devices", {
+              automaticOutput: !advancedAudio,
               mainDeviceId: desiredDuringStartup.main || null,
               monitorDeviceId: desiredDuringStartup.monitor || null,
             });
@@ -3074,7 +3161,7 @@ export default function App() {
   const bottomDockSliders = <>
     <label className="system-dock-control system-dock-seek">TIME {playbackTime}{playbackPosition}</label>
     <label className="system-dock-control">MASTER <b>{masterVolume}%</b>{masterVolumeSlider}</label>
-    <label className="system-dock-control"><span><span className="dock-gain-prefix">OUTPUT </span>GAIN</span>{outputGainReadout}{outputGainSlider}</label>
+    {advancedAudio && <label className="system-dock-control"><span><span className="dock-gain-prefix">OUTPUT </span>GAIN</span>{outputGainReadout}{outputGainSlider}</label>}
   </>;
   const tempoStepper = <div>
     <button data-icon-only type="button" aria-label="Decrease tempo" disabled={!info.midi_loaded} onClick={() => void changeTempo(Math.round(tempo) - 1)}><Icon name="minus" /></button>
@@ -3191,7 +3278,7 @@ export default function App() {
             <button type="button" className="preferences-mobile-menu-toggle" aria-expanded={preferencesMenuOpen} aria-controls="preferences-section-menu" onClick={() => setPreferencesMenuOpen(open => !open)}><Icon name="menu" /> {preferenceSections[preferencesTab]}<Icon className="preferences-menu-chevron" name={preferencesMenuOpen ? "chevron-up" : "chevron-down"} /></button>
             <nav id="preferences-section-menu" className={`preferences-sidebar${preferencesMenuOpen ? " is-mobile-open" : ""}`} aria-label="Preference sections">
               <button type="button" aria-current={preferencesTab === "general" ? "page" : undefined} className={preferencesTab === "general" ? "active" : ""} onClick={() => { setPreferencesTab("general"); setPreferencesMenuOpen(false); }}><Icon name="settings" /> General</button>
-              <button type="button" aria-current={preferencesTab === "audio" ? "page" : undefined} className={preferencesTab === "audio" ? "active" : ""} onClick={() => { setPreferencesTab("audio"); setPreferencesMenuOpen(false); }}><Icon name="headphones" /> Audio Outputs <small>{audioDevices.length}</small></button>
+              <button type="button" aria-current={preferencesTab === "audio" ? "page" : undefined} className={preferencesTab === "audio" ? "active" : ""} onClick={() => { setPreferencesTab("audio"); setPreferencesMenuOpen(false); }}><Icon name="headphones" /> Audio Outputs {advancedAudio && <small>{audioDevices.length}</small>}</button>
               <button type="button" aria-current={preferencesTab === "midi" ? "page" : undefined} className={preferencesTab === "midi" ? "active" : ""} onClick={() => { setPreferencesTab("midi"); setPreferencesMenuOpen(false); }}><Icon name="music" /> MIDI Outputs</button>
               <button type="button" aria-current={preferencesTab === "library" ? "page" : undefined} className={preferencesTab === "library" ? "active" : ""} onClick={() => { setPreferencesTab("library"); setPreferencesMenuOpen(false); }}><Icon name="music" /> MIDI Library <small>{songs.length}</small></button>
               <button type="button" aria-current={preferencesTab === "soundfonts" ? "page" : undefined} className={preferencesTab === "soundfonts" ? "active" : ""} onClick={() => { setPreferencesTab("soundfonts"); setPreferencesMenuOpen(false); }}><Icon name="audio-lines" /> SoundFont Library <small>{soundfonts.length}</small></button>
@@ -3236,10 +3323,10 @@ export default function App() {
                     {updateStatus && <p role="status">{updateStatus}</p>}
                   </div>
                   <div className="app-updates-actions">
-                    <button type="button" className="btn" disabled={updateStatus === "Checking for updates…"}
-                      onClick={() => void checkForUpdates()}>Check for updates</button>
+                    <button type="button" className="btn" disabled={updating}
+                      onClick={() => void installUpdate()}>Check for updates</button>
                     {availableUpdate && <button type="button" className="btn btn-primary"
-                      onClick={() => window.GNSynthAndroid?.openReleasePage()}>Download update</button>}
+                      disabled={updating} onClick={() => void installUpdate(availableUpdate)}>Install update</button>}
                   </div>
                 </section>}
               </div>}
@@ -3350,28 +3437,38 @@ export default function App() {
                 </div>
               </div>}
               {preferencesTab === "audio" && <div className="preferences-panel">
-                <div className="preferences-panel-title"><div><h3>Audio Outputs</h3></div><span className="preferences-count">{audioDevices.length} DEVICES</span></div>
+                <div className="preferences-panel-title"><div><h3>Audio Outputs</h3></div>{advancedAudio && <span className="preferences-count">{audioDevices.length} DEVICES</span>}</div>
                 
         <div className="top-audio-menu">
+          <label className="audio-device-field">
+            <span>Audio output mode</span>
+            <select value={audioOutputMode} disabled={startupLoading || busy || audioDeviceApplying} onChange={event => void chooseAudioOutputMode(event.target.value === "advanced" ? "advanced" : "automatic")}>
+              <option value="automatic">Automatic</option>
+              <option value="advanced">Advanced</option>
+            </select>
+          </label>
+          {!advancedAudio && <div className="audio-device-note">Audio follows your system media output, including Bluetooth when it is active.</div>}
 <div className="preferences-setting-card audio-engine-preference"><div><strong>Audio Engine</strong><small className="engine-preference-status"><span className={info.initialized && !engineError ? "status-dot on" : "status-dot"}/>{engineError ? "Engine issue" : info.initialized ? "Engine ready" : "Engine offline"}</small></div><button className="btn btn-primary" disabled={busy || audioDeviceApplying} onClick={() => void (info.initialized ? resetAudioEngine() : startAudioEngine())}>{busy ? (info.initialized ? "RESETTING…" : "STARTING…") : (info.initialized ? "RESET ENGINE" : "START / RETRY")}</button></div>
+{advancedAudio && <>
 <div className="audio-routing-grid">
           <label className="audio-device-field"><span>MAIN OUTPUT · SPEAKERS</span><select value={mainDeviceId} disabled={audioDeviceApplying} onChange={e => chooseMainDevice(e.target.value)}><option value="">Not selected</option>{mainDeviceId && !audioDevices.some(device => device.id === mainDeviceId) && <option value={mainDeviceId} disabled>Saved output unavailable</option>}{audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}{device.isDefault ? " · DEFAULT" : ""}</option>)}</select></label>
           <label className="audio-device-field"><span>MONITOR OUTPUT · HEADPHONES</span><select value={monitorDeviceId} disabled={audioDeviceApplying} onChange={e => chooseMonitorDevice(e.target.value)}><option value="">Not selected</option>{monitorDeviceId && !audioDevices.some(device => device.id === monitorDeviceId) && <option value={monitorDeviceId} disabled>Saved output unavailable</option>}{audioDevices.map(device => <option key={device.id} value={device.id}>{device.name}{device.isDefault ? " · DEFAULT" : ""}</option>)}</select></label>
           <button className="btn" disabled={audioDeviceApplying} onClick={() => void refreshAudioDevicesFromPreferences()}><Icon name="refresh-cw" /> {audioDeviceApplying ? "APPLYING…" : "REFRESH DEVICES"}</button>
         </div>
         <div className="audio-device-note">{!info.initialized ? "Audio engine is offline or starting. Device selections are saved and will be used when the engine starts." : audioDeviceApplying ? "Applying audio device change…" : !mainDeviceId ? "Main output is not selected, so the Main mix is silent. The internal render clock stays active so Monitor output can still play." : monitorDeviceId && monitorDeviceId === mainDeviceId ? "Main and Monitor share this device. Both independent mixes are routed to the same output; Monitor Send and Main mute controls remain separate." : monitorDeviceId ? "Dual output is active. Main plays the full mix; Monitor plays channels with MON SEND above 0%, even when those channels are muted on Main." : "Select a Monitor endpoint to enable the Monitor mix. Monitor follows each channel's MON SEND and remains independent of Main mute."} {info.initialized ? "Device changes apply immediately while audio is running." : ""}</div>
+        </>}
         <div className="beat-sync-panel">
           <div className="output-sync-heading"><strong>BEAT INDICATOR TIMING</strong><span>{beatAdvanceMs} ms advance</span></div>
           <label className="output-delay-control"><span><b>VISUAL BEAT ADVANCE</b><strong>{beatAdvanceMs} ms</strong></span><GuardedRange min="0" max="250" step="1" value={beatAdvanceMs} onValueChange={value => setBeatAdvanceMs(value)} /><small>Moves the visual beat ahead to compensate for display or polling delay. Does not alter audio playback.</small></label>
         </div>
-        <div className="output-sync-panel">
+        {advancedAudio && <div className="output-sync-panel">
           <div className="output-sync-heading"><strong>OUTPUT SYNCHRONIZATION</strong><span>0–1000 ms · 1 ms steps</span></div>
           <div className="output-sync-controls">
             <div className="output-delay-control"><span><b>MAIN OUTPUT DELAY</b><strong>{mainOutputDelayMs} ms</strong></span><div className="output-delay-slider-row"><button data-icon-only type="button" className="output-delay-step" aria-label="Decrease Main output delay by 1 millisecond" disabled={!outputDelaysReady || mainOutputDelayMs <= 0} onClick={() => setMainOutputDelayMs(value => Math.max(0, value - 1))}><Icon name="minus" /></button><GuardedRange aria-label="Main output delay" min="0" max="1000" step="1" value={mainOutputDelayMs} disabled={!outputDelaysReady} onValueChange={value => setMainOutputDelayMs(value)} /><button data-icon-only type="button" className="output-delay-step" aria-label="Increase Main output delay by 1 millisecond" disabled={!outputDelaysReady || mainOutputDelayMs >= 1000} onClick={() => setMainOutputDelayMs(value => Math.min(1000, value + 1))}><Icon name="plus" /></button></div><small>Use when Main needs additional delay.</small></div>
             <div className="output-delay-control"><span><b>MONITOR OUTPUT DELAY</b><strong>{monitorOutputDelayMs} ms</strong></span><div className="output-delay-slider-row"><button data-icon-only type="button" className="output-delay-step" aria-label="Decrease Monitor output delay by 1 millisecond" disabled={!outputDelaysReady || monitorOutputDelayMs <= 0} onClick={() => setMonitorOutputDelayMs(value => Math.max(0, value - 1))}><Icon name="minus" /></button><GuardedRange aria-label="Monitor output delay" min="0" max="1000" step="1" value={monitorOutputDelayMs} disabled={!outputDelaysReady} onValueChange={value => setMonitorOutputDelayMs(value)} /><button data-icon-only type="button" className="output-delay-step" aria-label="Increase Monitor output delay by 1 millisecond" disabled={!outputDelaysReady || monitorOutputDelayMs >= 1000} onClick={() => setMonitorOutputDelayMs(value => Math.min(1000, value + 1))}><Icon name="plus" /></button></div><small>Use when Monitor needs additional delay.</small></div>
           </div>
           <div className="audio-device-note">For Bluetooth Main + wired headphones, increase the delay on whichever output arrives first until both are aligned. Changes crossfade smoothly while playback continues. Delay settings are saved globally and per song.</div>
-        </div>
+        </div>}
         {engineError && <div className="audio-device-error">{engineError}</div>}
         {audioDeviceError && <div className="audio-device-error">Audio device issue: {audioDeviceError}</div>}
 </div>
@@ -3678,13 +3775,13 @@ export default function App() {
       <section id="app-mixer" ref={mixerSectionRef} className={`mixer-section mobile-drawer-panel ${drawerClass("mixer")}`}>
         <div className="section-title-row mixer-section-toolbar"><button data-icon-only className="mobile-panel-close" onClick={() => setMobileDrawer(null)} aria-label="Close mixer"><Icon name="x" /></button>
           <h2 className="mixer-panel-title">MIXER</h2>
-          <div className="mixer-meta"><label className={`monitor-mode-toggle ${monitorModeEnabled ? "is-active" : ""}`} title={monitorModeEnabled ? "Independent Monitor mix: channel MON OUT sends and Monitor metronome are active" : "Monitor mirrors the Main output mix"}><input type="checkbox" checked={monitorModeEnabled} onChange={e => setMonitorModeEnabled(e.target.checked)} /><span className="monitor-mode-indicator"/><b>MONITOR MODE</b><small>{monitorModeEnabled ? "ON" : "MAIN MIX"}</small></label>
+          <div className="mixer-meta">{advancedAudio && <label className={`monitor-mode-toggle ${monitorModeEnabled ? "is-active" : ""}`} title={monitorModeEnabled ? "Independent Monitor mix: channel MON OUT sends and Monitor metronome are active" : "Monitor mirrors the Main output mix"}><input type="checkbox" checked={monitorModeEnabled} onChange={e => setMonitorModeEnabled(e.target.checked)} /><span className="monitor-mode-indicator"/><b>MONITOR MODE</b><small>{monitorModeEnabled ? "ON" : "MAIN MIX"}</small></label>}
             <button type="button" className="quick-mute-toggle" title="Mute all channels except percussion and bass. Keep MIDI channel 2 when bass is undetected." disabled={busy} onClick={applyQuickMute}><Icon name="volume-x" /> QUICK MUTE</button>
             <button type="button" className="unmute-all-toggle" onClick={unmuteAllChannels}><Icon name="volume-2" /> UNMUTE ALL</button>
           </div>
         </div>
         <div className="collapse-body">
-          <details className="mixer-output-faders">
+          {advancedAudio && <details className="mixer-output-faders">
             <summary>
               <span className="mixer-output-level"><Icon name="volume-2" /> MAIN OUTPUT <b>{mainOutputPercent}%</b></span>
               <span className="mixer-output-level monitor"><Icon name="headphones" /> MONITOR OUTPUT <b>{monitorOutputPercent}%</b></span>
@@ -3694,7 +3791,7 @@ export default function App() {
               <label className="mixer-output-fader"><GuardedRange aria-label="Main output level percentage" min="0" max="100" step="1" value={mainOutputPercent} onValueChange={value => setMainOutputPercent(value)} /></label>
               <label className="mixer-output-fader monitor"><GuardedRange aria-label="Monitor output level percentage" min="0" max="100" step="1" value={monitorOutputPercent} onValueChange={value => setMonitorOutputPercent(value)} /></label>
             </div>
-          </details>
+          </details>}
           <div className="mobile-channel-selector" aria-label="Select mixer channel">
             {channels.map((channel, index) => {
               const instrument = lyrics.channelInstruments[index] || channelName(index);
@@ -3791,7 +3888,7 @@ export default function App() {
                   </div>
                   <div className="pan-group mobile-fader-row"><label htmlFor={`pan-${index}`}>PAN <b>{channel.pan === 64 ? "C" : channel.pan < 64 ? `L${64-channel.pan}` : `R${channel.pan-64}`}</b></label><GuardedRange id={`pan-${index}`} min="0" max="127" value={channel.pan} style={{ "--range-progress": `${(channel.pan / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { pan: value })} /><div className="pan-ends"><span>L</span><span>R</span></div></div>
                   <div className="reverb-send-group mobile-fader-row"><label htmlFor={`reverb-${index}`}>REVERB <b>{channel.reverbDepth}%</b></label><GuardedRange id={`reverb-${index}`} aria-label={`${channelName(index)} reverb depth`} min="0" max="100" step="1" value={channel.reverbDepth} style={{ "--range-progress": `${channel.reverbDepth}%` } as CSSProperties} onValueChange={value => updateChannel(index, { reverbDepth: value })} /><div className="reverb-send-note">CHANNEL REVERB SEND</div></div>
-                  <div className="monitor-send-group mobile-fader-row"><label htmlFor={`monitor-send-${index}`}>MON OUT <b>{channel.monitorSend}%</b></label><GuardedRange id={`monitor-send-${index}`} aria-label={`${channelName(index)} monitor send`} min="0" max="100" step="1" value={channel.monitorSend} style={{ "--range-progress": `${channel.monitorSend}%` } as CSSProperties} onValueChange={value => updateChannel(index, { monitorSend: value })} /><div className="monitor-send-note">HEADPHONES · LIVE SEND</div></div>
+                  {advancedAudio && <div className="monitor-send-group mobile-fader-row"><label htmlFor={`monitor-send-${index}`}>MON OUT <b>{channel.monitorSend}%</b></label><GuardedRange id={`monitor-send-${index}`} aria-label={`${channelName(index)} monitor send`} min="0" max="100" step="1" value={channel.monitorSend} style={{ "--range-progress": `${channel.monitorSend}%` } as CSSProperties} onValueChange={value => updateChannel(index, { monitorSend: value })} /><div className="monitor-send-note">HEADPHONES · LIVE SEND</div></div>}
                 </article>
               );
             })}
@@ -3816,7 +3913,7 @@ export default function App() {
         </div>
         <div className="dock-stepper dock-tempo-stepper"><small>TEMPO (BPM)</small>{tempoStepper}</div>
         <div className="dock-metronome-control">
-          <button className={`metronome-toggle ${metronomeEnabled ? "is-active" : ""}`} disabled={!info.midi_loaded || !monitorDeviceId} aria-label="Metronome" aria-pressed={metronomeEnabled} title={monitorDeviceId ? "Monitor-only metronome · follows the MIDI song tempo" : "Select a Monitor output in Preferences first"} onClick={() => setMetronomeEnabled(value => !value)}><Icon name="music" className="metronome-icon" /><span className="metronome-label">METRONOME</span><small>{metronomeEnabled ? "ON" : "OFF"}</small></button>
+          {advancedAudio && <button className={`metronome-toggle ${metronomeEnabled ? "is-active" : ""}`} disabled={!info.midi_loaded || !monitorDeviceId} aria-label="Metronome" aria-pressed={metronomeEnabled} title={monitorDeviceId ? "Monitor-only metronome · follows the MIDI song tempo" : "Select a Monitor output in Preferences first"} onClick={() => setMetronomeEnabled(value => !value)}><Icon name="music" className="metronome-icon" /><span className="metronome-label">METRONOME</span><small>{metronomeEnabled ? "ON" : "OFF"}</small></button>}
           <label className="metronome-volume-control"><span>CLICK <b>{metronomeVolume}%</b></span><GuardedRange min="0" max="100" step="1" value={metronomeVolume} disabled={!metronomeEnabled} onValueChange={value => setMetronomeVolume(value)} /></label>
         </div>
         <div className="dock-stepper dock-transpose-stepper"><small>KEY</small>{transposeStepper}</div>
@@ -3866,9 +3963,9 @@ export default function App() {
           <section className="player-control-group" aria-labelledby="player-control-audio">
             <h3 id="player-control-audio">Audio</h3>
             <label className="mobile-control-slider" style={{ "--control-progress": `${masterVolume / 3}%` } as CSSProperties}>Master volume <b>{masterVolume}%</b>{masterVolumeSlider}</label>
-            <label className="mobile-control-slider" style={{ "--control-progress": `${((outputGainDb + 12) / 24) * 100}%` } as CSSProperties}>Output gain {outputGainReadout}{outputGainSlider}</label>
+            {advancedAudio && <label className="mobile-control-slider" style={{ "--control-progress": `${((outputGainDb + 12) / 24) * 100}%` } as CSSProperties}>Output gain {outputGainReadout}{outputGainSlider}</label>}
           </section>
-          <section className="player-control-group" aria-labelledby="player-control-metronome">
+          {advancedAudio && <section className="player-control-group" aria-labelledby="player-control-metronome">
             <div className="player-control-metronome-heading">
               <div>
                 <h3 id="player-control-metronome">Metronome</h3>
@@ -3877,7 +3974,7 @@ export default function App() {
               <button type="button" className={`metronome-toggle ${metronomeEnabled ? "is-active" : ""}`} aria-label="Metronome" aria-pressed={metronomeEnabled} disabled={!info.midi_loaded || !monitorDeviceId} onClick={() => setMetronomeEnabled(value => !value)}><Icon name="music" /> {metronomeEnabled ? "On" : "Off"}</button>
             </div>
             <label className="mobile-control-slider" style={{ "--control-progress": `${metronomeVolume}%` } as CSSProperties}>Click volume <b>{metronomeVolume}%</b><GuardedRange min="0" max="100" value={metronomeVolume} disabled={!metronomeEnabled} onValueChange={value => setMetronomeVolume(value)} /></label>
-          </section>
+          </section>}
         </div>
       </section>
       {window.GNSynthAndroid && <footer className="status-console" role="status" aria-live="polite">
