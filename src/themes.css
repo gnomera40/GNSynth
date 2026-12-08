@@ -133,7 +133,7 @@
   background: transparent;
   color: inherit;
 }
-:root[data-theme] .preferences-window :is(.preferences-setting-card, .profile-entry, .soundfont-priority-row, .beat-sync-panel, .output-sync-panel, .audio-device-note, .control-field) {
+:root[data-theme] .preferences-window :is(.preferences-setting-card, .profile-entry, .soundfont-priority-row, .beat-sync-panel, .output-sync-panel, .control-field) {
   background: var(--panel);
   color: var(--text);
   border-color: var(--line);
@@ -225,10 +225,15 @@
   border-color: var(--danger) !important;
   color: var(--danger) !important;
 }
-:root[data-theme] :is(.unmute-all-toggle, .monitor-mode-toggle.is-active, .metronome-toggle.is-active) {
+:root[data-theme] :is(.unmute-all-toggle, .monitor-mode-toggle.is-active) {
   background: var(--success-panel) !important;
   border-color: var(--success) !important;
   color: var(--success) !important;
+}
+:root[data-theme] .metronome-control > .metronome-toggle.is-active {
+  background: #ed8627 !important;
+  border-color: #ed8627 !important;
+  color: #201304 !important;
 }
 :root[data-theme] :is(.mixer-section .channel-tile-actions .tile-solo.is-active, .mixer-section .channel-actions .active-solo, .mobile-primary-nav .song-library-trigger[aria-expanded="true"]) {
   background: var(--selected) !important;

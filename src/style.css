@@ -1,12 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=DM+Mono:wght@400;500&display=swap');
-
-@font-face {
-  font-family: "Roboto Condensed";
-  src: url("/fonts/roboto-condensed.ttf") format("truetype");
-  font-style: normal;
-  font-weight: 100 900;
-  font-display: swap;
-}
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&display=swap');
 
 /* Keep Android app text from being selected by a long press. */
 .android-app {
@@ -1368,7 +1360,16 @@ button:focus-visible, [role="button"]:focus-visible,
 .preferences-content .profile-entry { padding:10px 0; }
 .preferences-content .profile-menu-actions { margin:14px 0; }
 .preferences-content .profile-menu-note { display:block; margin-top:14px; font-size:10px; }
-.preferences-content .audio-routing-grid { grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; }
+.preferences-content .audio-routing-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  margin-block-start: 16px;
+}
+.library-recent-heading {
+  padding: 8px 4px 4px;
+  color: var(--muted, #a0aab6);
+  font-size: 11px;
+  font-weight: 700;
+}
 .preferences-content .audio-device-note { margin:12px 0; line-height:1.6; }
 .preferences-content .audio-device-error { margin-top:12px; }
 .preferences-content .soundfont-priority-row { padding:10px 0; }
@@ -3846,6 +3847,27 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
 
 /* Mobile mixer: compact peak-lit channel buttons with one focused channel editor. */
 .mobile-channel-selector,.mobile-selected-channel-label{display:none}
+.mixer-section .mobile-channel-selector { overflow-anchor:none; }
+.mixer-section .channel-tile { touch-action:manipulation; }
+.mixer-section.mobile-drawer-visible .mobile-mixer-editor.is-closed { display:none !important; }
+.mixer-section.mobile-drawer-visible .mobile-mixer-editor.is-open {
+  animation:mixer-strip-slide-up 190ms cubic-bezier(.2,.75,.25,1) both;
+}
+.mixer-section.mobile-drawer-visible .mobile-mixer-editor.is-open.is-exiting {
+  animation:mixer-strip-slide-down 170ms ease-in both;
+  pointer-events:none !important;
+}
+@keyframes mixer-strip-slide-up {
+  from { translate:0 100%; }
+  to { translate:0 0; }
+}
+@keyframes mixer-strip-slide-down {
+  from { translate:0 0; }
+  to { translate:0 100%; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .mixer-section.mobile-drawer-visible .mobile-mixer-editor.is-open { animation:none; }
+}
 @media(max-width:700px){
   .mixer-section.mobile-drawer-visible .mobile-channel-selector{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:4px 0 14px}
   .mixer-section.mobile-drawer-visible .channel-tile{position:relative;display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0;min-height:82px;padding:8px 8px 7px;border:1px solid #3a3a3a;border-radius:10px;background:#202020;color:#eee;text-align:left;overflow:hidden;cursor:pointer;touch-action:manipulation}
@@ -4264,7 +4286,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     transform:none !important;
     writing-mode:horizontal-tb !important;
     accent-color:#ed8627 !important;
-    touch-action:pan-x !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .channel-actions {
     flex-direction:row !important;
@@ -4446,7 +4467,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     transform:none !important;
     writing-mode:horizontal-tb !important;
     accent-color:#ed8627 !important;
-    touch-action:pan-x !important;
     cursor:pointer !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .fader-well input[type="range"]::-webkit-slider-runnable-track {
@@ -4666,7 +4686,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     padding:0 !important;
     background:transparent !important;
     accent-color:#ed8627 !important;
-    touch-action:pan-x !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .fader-well input[type="range"]::-webkit-slider-runnable-track,
   .mixer-section.mobile-drawer-visible .channel-strip .pan-group input[type="range"]::-webkit-slider-runnable-track,
@@ -4802,7 +4821,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     -webkit-appearance:none !important;
     appearance:none !important;
     background:transparent !important;
-    touch-action:pan-x !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .fader-well input[type="range"]::-webkit-slider-runnable-track,
   .mixer-section.mobile-drawer-visible .channel-strip .pan-group input[type="range"]::-webkit-slider-runnable-track,
@@ -4925,7 +4943,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     padding:0 !important;
     background:transparent !important;
     accent-color:#ed8627 !important;
-    touch-action:pan-x !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .mobile-fader-row input[type="range"]::-webkit-slider-runnable-track {
     height:5px !important;
@@ -4980,11 +4997,9 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     max-height:0 !important;
     opacity:0 !important;
     transform:translateY(14px) !important;
-    transition:max-height .34s cubic-bezier(.2,.75,.25,1), opacity .24s ease, transform .34s cubic-bezier(.2,.75,.25,1) !important;
     min-height:0 !important;
     overflow:hidden !important;
     pointer-events:none !important;
-    will-change:grid-template-rows,opacity,transform;
   }
   .mixer-section.mobile-drawer-visible .mobile-mixer-editor.is-open {
     max-height:calc(46 * var(--app-dvh) / 100) !important;
@@ -5126,7 +5141,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     box-sizing:border-box !important;
     background:transparent !important;
     accent-color:#ed8627 !important;
-    touch-action:pan-x !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .mobile-fader-row input[type="range"]::-webkit-slider-runnable-track {
     height:5px !important;
@@ -5347,7 +5361,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     border:0 !important;
     background:transparent !important;
     accent-color:#ed8627 !important;
-    touch-action:pan-x !important;
     box-sizing:border-box !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .meter-volume-row .fader-well input[type="range"]::-webkit-slider-runnable-track {
@@ -5450,7 +5463,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     border:0 !important;
     background:transparent !important;
     accent-color:#ed8627 !important;
-    touch-action:pan-x !important;
     box-sizing:border-box !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .meter-volume-row .fader-well input[type="range"]::-webkit-slider-runnable-track {
@@ -5547,7 +5559,6 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     border:0 !important;
     background:transparent !important;
     accent-color:#ed8627 !important;
-    touch-action:pan-x !important;
     box-sizing:border-box !important;
   }
   .mixer-section.mobile-drawer-visible .channel-strip .mobile-volume-control > input[type="range"]::-webkit-slider-runnable-track {
@@ -5588,6 +5599,20 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
 
 
 /* Fix 15: channel tile M/S controls, equal-width faders and orange send fills. */
+.mixer-section .channel-tile-actions { flex-direction:column; }
+.channel-strip-toggles {
+  display:flex;
+  flex:none;
+  gap:4px;
+  margin-inline-start:auto;
+}
+.mixer-section .channel-strip .channel-strip-toggles .toggle {
+  width:26px;
+  height:24px;
+  padding:0;
+  font-size:10px;
+  touch-action:manipulation;
+}
 @media (max-width:700px) {
   .mixer-section.mobile-drawer-visible .mobile-channel-selector {
     grid-template-columns:repeat(2,minmax(0,1fr)) !important;
@@ -5599,26 +5624,27 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
   }
   .mixer-section.mobile-drawer-visible .channel-tile-wrap > .channel-tile {
     width:100% !important;
-    padding-right:58px !important;
+    padding-right:41px !important;
   }
   .mixer-section.mobile-drawer-visible .channel-tile-actions {
     position:absolute !important;
     right:7px !important;
-    bottom:7px !important;
+    top:50% !important;
+    transform:translateY(-50%);
     z-index:3 !important;
     display:flex !important;
     gap:4px !important;
   }
   .mixer-section.mobile-drawer-visible .channel-tile-actions .tile-toggle {
-    width:22px !important;
-    height:20px !important;
+    width:26px !important;
+    height:24px !important;
     padding:0 !important;
     border:1px solid #454b53 !important;
     border-radius:5px !important;
     background:#292d32 !important;
     color:#aeb5bd !important;
-    font:800 9px Inter, "Segoe UI", sans-serif !important;
-    line-height:18px !important;
+    font:800 10px Inter, "Segoe UI", sans-serif !important;
+    line-height:22px !important;
     text-align:center !important;
     touch-action:manipulation !important;
   }
@@ -5835,8 +5861,9 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
 /* Fix 17: keep the collapsed mixer editor out of layout, align MON OUT like
    every other fader, lift toast, and make collection/drawer actions reliable. */
 @media (max-width: 700px) {
-  /* The channel grid owns all remaining height while no strip is selected. */
+  /* Keep the channel grid's scroll viewport stable as the strip opens and closes. */
   .mixer-section.mobile-drawer-visible .collapse-body {
+    position:relative;
     display:flex !important;
     flex:1 1 auto !important;
     flex-direction:column !important;
@@ -5846,24 +5873,26 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
   }
   .mixer-section.mobile-drawer-visible .mobile-channel-selector {
     flex:1 1 0 !important;
+    align-content:start !important;
+    grid-auto-rows:74px;
     min-height:0 !important;
     max-height:none !important;
     width:100% !important;
   }
-  .mixer-section.mobile-drawer-visible .mobile-mixer-editor.is-closed {
-    display:block !important;
-    flex:0 0 0 !important;
-    width:100% !important;
-    height:0 !important;
-    min-height:0 !important;
-    max-height:0 !important;
-    margin:0 !important;
-    padding:0 !important;
-    border:0 !important;
-    overflow:hidden !important;
+  .mixer-section.mobile-drawer-visible .channel-tile-wrap > .channel-tile {
+    height:100%;
+  }
+  /* Reserve scroll room behind the overlay without changing the fixed tile rows. */
+  .mixer-section.mobile-drawer-visible .collapse-body:has(> .mobile-mixer-editor.is-open:not(.is-exiting)) > .mobile-channel-selector::after {
+    content:"";
+    grid-column:1 / -1;
+    block-size:calc(42 * var(--app-dvh) / 100);
+    pointer-events:none;
   }
   .mixer-section.mobile-drawer-visible .mobile-mixer-editor.is-open {
-    flex:0 1 auto !important;
+    position:absolute;
+    inset:auto 0 0;
+    z-index:4;
     width:100% !important;
     max-height:calc(42 * var(--app-dvh) / 100) !important;
     min-height:0 !important;
@@ -5874,6 +5903,10 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
     min-height:0 !important;
     overflow-y:auto !important;
     -webkit-overflow-scrolling:touch !important;
+    padding-bottom:0 !important;
+  }
+  .mixer-section.mobile-drawer-visible .mobile-mixer-editor .channel-strip.mobile-channel-active {
+    padding-bottom:8px !important;
   }
 
   /* MON OUT uses the same two-column label/slider row as PAN and REVERB. */
@@ -6054,13 +6087,21 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
   .preferences-window .preferences-panel-title h3 { font-size:18px !important; }
 }
 
-/* Preferences modal open/close motion. Keep it mounted for the exit transition. */
+/* Keep Preferences mounted and hide it after the exit transition. */
 .preferences-overlay {
   opacity:0;
-  transition:opacity 220ms ease;
+  visibility:hidden;
+  transition:opacity 160ms ease-out, visibility 0s linear 160ms;
 }
-.preferences-overlay.is-open { opacity:1; }
-.preferences-overlay.is-closing { opacity:0; pointer-events:none; }
+.preferences-overlay.is-open {
+  opacity:1;
+  visibility:visible;
+  transition:opacity 180ms ease-out;
+}
+.preferences-overlay.is-closed { pointer-events:none; }
+@media (max-width: 900px) {
+  .preferences-overlay { backdrop-filter:none; }
+}
 
 /* Keep motion compositor-friendly and avoid expensive blur during drawer transitions. */
 .mobile-drawer-panel,
@@ -6372,6 +6413,71 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
 .channel-program-select{min-width:0;}
 .channel-program-select select{width:100%;max-width:100%;min-width:0;border:0;background:transparent;color:inherit;font:inherit;font-size:inherit;font-weight:700;text-align:center;text-overflow:ellipsis;outline-offset:2px;}
 .channel-program-select select option{background:var(--panel-bg,#20242b);color:var(--text-color,#fff);}
+
+.app-choice-trigger {
+  display:inline-flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:6px;
+  min-width:0;
+  max-width:100%;
+  min-height:36px;
+  padding:5px 8px;
+  border:1px solid var(--line,#43546a);
+  border-radius:6px;
+  background:var(--panel,#20242b);
+  color:var(--text,#edf2f7);
+  text-align:left;
+  font:inherit;
+  cursor:pointer;
+  touch-action:manipulation;
+}
+.app-choice-trigger > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.app-choice-trigger .app-icon { width:14px; height:14px; flex:none; }
+.app-choice-trigger:disabled { opacity:.55; cursor:default; }
+.mixer-section .app-choice-trigger,
+.audio-device-field .app-choice-trigger,
+.force-midi-output-ports .app-choice-trigger { width:100%; }
+.preferences-general-settings .app-choice-trigger { max-width:50%; }
+.channel-program-select .app-choice-trigger { min-height:40px; }
+.channel-program-select .app-choice-trigger > span { white-space:normal; overflow-wrap:anywhere; }
+
+.app-choice-dialog {
+  width:min(420px,calc(100% - 24px));
+  max-height:calc(var(--app-dvh) - 32px);
+  padding:0;
+  border:1px solid var(--line,#43546a);
+  border-radius:12px;
+  background:var(--panel,#20242b);
+  color:var(--text,#edf2f7);
+}
+.app-choice-dialog::backdrop { background:#03070bb0; }
+.app-choice-content { display:flex; flex-direction:column; max-height:inherit; }
+.app-choice-content header {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  padding:10px 12px;
+  border-bottom:1px solid var(--line,#43546a);
+}
+.app-choice-content h2 { margin:0; font-size:15px; }
+.app-choice-options { overflow-y:auto; overscroll-behavior:contain; list-style:none; margin:0; padding:6px; }
+.app-choice-options button {
+  display:block;
+  width:100%;
+  min-height:42px;
+  padding:8px 10px;
+  border:1px solid transparent;
+  border-radius:6px;
+  background:transparent;
+  color:inherit;
+  text-align:left;
+  overflow-wrap:anywhere;
+  cursor:pointer;
+}
+.app-choice-options button[aria-current="true"] { border-color:var(--accent,#ed8627); }
+.app-choice-options button:disabled { opacity:.5; cursor:default; }
 .mixer-section :is(.channel-tile-name, .channel-name, .channel-program-select select, .channel-program-select option) {
   font-family: "Roboto Condensed", "Arial Narrow", sans-serif !important;
 }
@@ -6442,7 +6548,7 @@ details[open] > .wifi-midi-output-summary svg { transform: rotate(180deg); }
 :root[data-color-scheme="light"] .unmute-all-toggle { background:#edf6e8; color:#315b22; border-color:#91b77e; }
 
 /* Playback transport and touch-safe ranges. */
-input.guarded-range { touch-action: pan-y; }
+input[type="range"].guarded-range { touch-action: none !important; }
 
 .playback-dock.player-transport {
   grid-template-columns: auto auto minmax(55px, 1fr) auto auto auto;
@@ -6580,7 +6686,7 @@ input.guarded-range { touch-action: pan-y; }
     background: var(--control);
     color: var(--text);
   }
-  .player-control-stepper .tempo-input { width: 100%; min-width: 0; text-align: center; }
+  .player-control-stepper .tempo-input { width: 100% !important; min-width: 0 !important; text-align: center; }
   .player-control-stepper strong { font-size: 11px; text-align: center; overflow-wrap: anywhere; }
   .player-control-metronome-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .player-control-metronome-heading small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
@@ -6631,8 +6737,17 @@ input.guarded-range { touch-action: pan-y; }
 .preferences-window .profile-entry .btn { flex:none; }
 .preferences-window .profile-entry button[data-icon-only] { min-width:38px; }
 .preferences-window .preferences-panel .soundfont-priority-row { gap:9px !important; }
-.preferences-window .preferences-footer .btn { margin:0; min-height:38px; }
-.preferences-footer-actions { display: flex; flex-wrap: nowrap; justify-content: flex-end; gap: 8px; margin-inline-start: auto; }
+.preferences-window .preferences-footer .btn { margin:0; min-height:44px; }
+.preferences-window .preferences-footer-actions button[data-icon-only] {
+  flex: 0 0 44px;
+  width: 44px;
+  min-width: 44px;
+}
+.preferences-window .preferences-footer-actions button[data-icon-only] > .app-icon {
+  width: 20px;
+  height: 20px;
+}
+.preferences-footer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-inline-start: auto; }
 .preferences-footer-actions .btn { white-space: nowrap; }
 .preferences-window .preferences-footer .preferences-test-tone {
   background: #ed8627;
@@ -6653,6 +6768,10 @@ input.guarded-range { touch-action: pan-y; }
   min-height: 48px;
   padding: 6px 0;
   border-bottom: 1px solid var(--line, rgba(128, 128, 128, .24));
+}
+.preferences-general-settings .smooth-stop-duration {
+  width: min(50%, 240px);
+  accent-color: #ed8627;
 }
 .preferences-general-settings small { display: block; color: var(--muted, #8994a5); margin-top: 3px; }
 .app-updates-card {
@@ -6779,26 +6898,30 @@ input.guarded-range { touch-action: pan-y; }
   .preferences-window .preferences-setting-card > .btn { align-self:flex-start; }
 }
 @media (max-width: 900px) {
-  /* Keep the open sheet layout during the exit so only its position changes. */
+  /* Keep drawer geometry stable while the panel and scrim animate. */
   .workspace-panels .playlist-panel.mobile-drawer-visible,
-  .workspace-panels .mixer-section.mobile-drawer-visible {
-    transition:transform 300ms cubic-bezier(.22,.75,.25,1) !important;
+  .app-shell > .mixer-section.mobile-drawer-visible {
+    transition:transform 210ms cubic-bezier(.2,.75,.25,1), opacity 150ms ease-out !important;
   }
-  .workspace-panels .mixer-section.mobile-drawer-visible.is-drawer-closing {
-    transform:translate3d(-100%,0,0) !important;
-    transition-duration:160ms !important;
+  .workspace-panels .playlist-panel.mobile-drawer-visible.is-drawer-closing,
+  .app-shell > .mixer-section.mobile-drawer-visible.is-drawer-closing {
+    opacity:0 !important;
+    transition:transform 170ms cubic-bezier(.25,.6,.4,1), opacity 150ms ease-out !important;
     pointer-events:none !important;
   }
-  .workspace-panels .mixer-section.mobile-drawer-visible { will-change:transform; }
+  .app-shell > .mixer-section.mobile-drawer-visible.is-drawer-closing {
+    transform:translate3d(-100%,0,0) !important;
+  }
   .mixer-section .mobile-panel-close { touch-action:manipulation; }
   .workspace-panels .playlist-panel.mobile-drawer-visible.is-drawer-closing {
     transform:translate3d(100%,0,0) !important;
-    pointer-events:none !important;
   }
 }
 @media (max-width: 900px) and (prefers-reduced-motion: reduce) {
-  .workspace-panels .playlist-panel.mobile-drawer-visible,
-  .workspace-panels .mixer-section.mobile-drawer-visible { transition:none !important; }
+  .workspace-panels .playlist-panel,
+  .app-shell > .mixer-section,
+  .mobile-controls-panel,
+  .mobile-drawer-scrim { transition:none !important; }
 }
 
 .landscape-dock-sliders, .landscape-nav-label { display: none; }
@@ -6862,16 +6985,6 @@ input.guarded-range { touch-action: pan-y; }
   }
   .android-app .player-transport .tempo-input { width: 34px !important; min-width: 34px !important; }
   .android-app .player-transport .dock-transpose-stepper strong { font-size: 11px; }
-  .android-app .player-transport .dock-metronome-control {
-    display: flex !important;
-    gap: 4px;
-    padding: 0 2px;
-    border: 0;
-  }
-  .android-app .player-transport .metronome-toggle { min-height: 42px; padding: 0 4px; }
-  .android-app .player-transport .metronome-label { display: none; }
-  .android-app .player-transport .metronome-volume-control { min-width: 52px; gap: 0; }
-  .android-app .player-transport .metronome-volume-control input { width: 52px; height: 26px; margin: 0; }
   .android-app .app-toast-stack { bottom: calc(var(--landscape-dock-height) + 8px); }
   .android-app .mobile-primary-nav > .mobile-more-controls,
   .android-app .mobile-drawer-scrim[data-drawer="controls"],
@@ -7046,10 +7159,13 @@ input.guarded-range { touch-action: pan-y; }
   }
   .android-app .mixer-section .mixer-output-faders {
     grid-column: 1 / -1;
+    grid-row: 1;
     margin: 0;
     padding: 5px 8px;
   }
   .android-app .mixer-section .mobile-channel-selector {
+    grid-column: 1;
+    grid-row: 2;
     display: grid !important;
     grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
     grid-auto-rows: minmax(70px, auto);
@@ -7069,7 +7185,7 @@ input.guarded-range { touch-action: pan-y; }
     width: 100%;
     min-width: 0;
     min-height: 70px !important;
-    padding: 5px 6px 25px !important;
+    padding: 5px 40px 5px 6px !important;
     border: 1px solid #43546a;
     border-radius: 8px;
     background: #202b38;
@@ -7085,14 +7201,15 @@ input.guarded-range { touch-action: pan-y; }
   .android-app .mixer-section .channel-tile-meter-fill { display: block; height: 100% !important; background: #ed8627; }
   .android-app .mixer-section .channel-tile-actions {
     position: absolute;
-    bottom: 3px !important;
+    top: 50% !important;
     right: 5px !important;
     display: flex;
     gap: 4px;
+    transform: translateY(-50%);
   }
   .android-app .mixer-section .tile-toggle {
-    min-width: 25px;
-    height: 22px;
+    min-width: 29px;
+    height: 24px;
     padding: 0;
     border: 1px solid #526278;
     border-radius: 4px;
@@ -7103,12 +7220,20 @@ input.guarded-range { touch-action: pan-y; }
   .android-app .mixer-section .tile-mute.is-active { background: #963e3d; color: #fff; }
   .android-app .mixer-section .tile-solo.is-active { background: #ed8627; color: #17120c; }
   .android-app .mixer-section .mobile-mixer-editor.is-closed { display: none !important; }
+  .android-app .mixer-section.mobile-drawer-visible .collapse-body:has(> .mobile-mixer-editor.is-open:not(.is-exiting)) > .mobile-channel-selector::after {
+    content:none;
+  }
   .android-app .mixer-section .mobile-mixer-editor.is-open {
+    position:static;
     grid-column: 2;
     grid-row: 2;
+    align-self: stretch;
+    min-width: 0;
     min-height: 0 !important;
     max-height: none !important;
-    overflow: auto !important;
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    overscroll-behavior-y: contain;
   }
   .android-app .mixer-section .mobile-mixer-editor.is-open .mixer-scroll {
     display: block !important;
@@ -7127,7 +7252,10 @@ input.guarded-range { touch-action: pan-y; }
     width: 100% !important;
     min-width: 0 !important;
     max-width: none !important;
+    height: auto !important;
     min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
   }
   .android-app .mixer-section .mobile-channel-active .meter-volume-row { display: none !important; }
   .android-app .mixer-section .mobile-channel-active .mobile-volume-control {
@@ -7483,7 +7611,12 @@ body { min-width: min(320px, 100%); }
     margin: 8px 12px 12px;
   }
 
-  .desktop-app .mixer-section .channel-tile-wrap { min-width: 0; }
+  .desktop-app .mixer-section .channel-tile-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px;
+    min-width: 0;
+  }
   .desktop-app .mixer-section .channel-tile {
     display: grid;
     gap: 4px;
@@ -7506,8 +7639,8 @@ body { min-width: min(320px, 100%); }
   .desktop-app .mixer-section .channel-tile-state { display: none; }
   .desktop-app .mixer-section .channel-tile-meter { height: 4px; overflow: hidden; background: var(--surface); }
   .desktop-app .mixer-section .channel-tile-meter-fill { display: block; height: 100% !important; background: var(--accent, #ed8627); }
-  .desktop-app .mixer-section .channel-tile-actions { display: flex; gap: 4px; margin-top: 4px; }
-  .desktop-app .mixer-section .tile-toggle { flex: 1; min-height: 30px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--text); cursor: pointer; }
+  .desktop-app .mixer-section .channel-tile-actions { display: flex; gap: 4px; }
+  .desktop-app .mixer-section .tile-toggle { flex: 1; min-width: 26px; min-height: 34px; padding: 0; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--text); cursor: pointer; }
   .desktop-app .mixer-section .tile-mute.is-active { background: #963e3d; color: #fff; }
   .desktop-app .mixer-section .tile-solo.is-active { background: #ed8627; color: #17120c; }
 
@@ -7580,9 +7713,22 @@ body { min-width: min(320px, 100%); }
 .preferences-qr-content h2 { margin: 0; font-size: 1.05rem; }
 .preferences-qr-content img { width: min(224px, 100%, 56dvh); aspect-ratio: 1; background: #fff; padding: 8px; border-radius: 8px; }
 .preferences-qr-content a { color: inherit; font-size: .85rem; overflow-wrap: anywhere; text-align: center; }
-.alpha-diagnostics-notice .preferences-qr-content { padding: 18px; text-align: center; }
-.alpha-diagnostics-notice p { margin: 0; line-height: 1.45; }
-.alpha-diagnostics-notice .preferences-qr-content > div { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.user-name-prompt label { display:grid; gap:6px; width:100%; }
+.user-name-actions { display:flex; justify-content:flex-end; gap:8px; width:100%; }
+.username-settings { display:grid; gap:10px; margin-bottom:12px; }
+.username-settings label { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.username-settings input,
+.user-name-prompt input {
+  min-width:0;
+  min-height:36px;
+  padding:5px 8px;
+  border:1px solid var(--line,#43546a);
+  border-radius:6px;
+  background:var(--surface,#191d23);
+  color:inherit;
+}
+.username-settings input { width:min(44%,180px); }
+.username-settings .btn { justify-self:end; }
 
 .audio-refresh-status {
   display: flex;
@@ -7610,4 +7756,77 @@ body { min-width: min(320px, 100%); }
   height: 16px;
   transform: translateY(-50%);
   pointer-events: none;
+}
+
+
+.landscape-metronome,
+.top-playback-dock .landscape-preferences {
+  display: none;
+}
+.metronome-control { flex: none; }
+.metronome-control > .metronome-toggle {
+  width: 38px;
+  min-height: 36px;
+  justify-content: center;
+  padding: 0;
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.metronome-settings-dialog .preferences-qr-content {
+  padding: 18px;
+  gap: 20px;
+}
+.metronome-settings-dialog header button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+}
+.metronome-level-setting {
+  display: grid;
+  width: 100%;
+  gap: 8px;
+}
+.metronome-level-setting span {
+  display: flex;
+  justify-content: space-between;
+}
+.metronome-level-setting input {
+  width: 100%;
+  height: 36px;
+  margin: 0;
+  accent-color: #ed8627;
+}
+.preferences-content .top-audio-menu .audio-engine-preference {
+  margin-top: 20px;
+}
+@media (orientation: landscape) {
+  .landscape-metronome { display: block; }
+  .top-playback-dock .landscape-preferences {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 36px;
+    min-height: 36px;
+    padding: 0;
+  }
+  .top-playback-dock .preferences-launch-btn,
+  .dock-metronome-control,
+  .portrait-metronome { display: none !important; }
+}
+@media (orientation: portrait) {
+  .tempo-stepper-buttons {
+    display: grid !important;
+    grid-template-columns: 36px minmax(0, 1fr) 36px;
+    justify-items: stretch;
+    align-items: center;
+  }
+  .tempo-stepper-buttons .tempo-input {
+    width: 100% !important;
+    min-width: 0 !important;
+    margin: 0;
+  }
 }

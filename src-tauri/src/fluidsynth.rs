@@ -215,10 +215,14 @@ unsafe impl Send for Api {}
 
 const MAX_ROUTING_SOUNDFONTS: usize = 64;
 
-/// Try the requested preset in priority order, then fall back to GM Piano for
-/// melodic channels (bank 0 / program 0). The caller supplies a stack-backed
-/// ordered ID slice, so this helper also remains allocation-free in the MIDI
-/// player's real-time callback.
+fn read_drum_kit_fallback(cache: &AtomicU64) -> Option<(i32, i32)> {
+    let packed = cache.load(Ordering::Acquire);
+    (packed != 0).then(|| (((packed >> 7) - 1) as i32, (packed & 0x7f) as i32))
+}
+
+/// Try the requested preset across loaded SoundFonts, then look for the same
+/// instrument in the standard bank. For percussion, use the standard kit or
+/// another available drum kit when the requested kit is missing.
 unsafe fn select_preset_with_fallback(
     program_select: SynthProgramSelect,
     synth: *mut c_void,
@@ -227,26 +231,53 @@ unsafe fn select_preset_with_fallback(
     bank: c_int,
     program: c_int,
     allow_piano_fallback: bool,
+    drum_kit: Option<(i32, i32)>,
 ) -> Option<(i32, c_int, c_int)> {
-    for &soundfont_id in soundfont_ids {
-        if soundfont_id < 0 { continue; }
-        if program_select(synth, channel, soundfont_id, bank, program) == 0 {
-            return Some((soundfont_id, bank, program));
+    let standard_bank = if allow_piano_fallback { 0 } else { 128 };
+    let candidates = [
+        Some((bank, program)),
+        (bank != standard_bank).then_some((standard_bank, program)),
+        (program != 0).then_some((standard_bank, 0)),
+    ];
+    for (candidate_bank, candidate_program) in candidates.into_iter().flatten() {
+        for &soundfont_id in soundfont_ids {
+            if soundfont_id >= 0 &&
+                program_select(synth, channel, soundfont_id, candidate_bank, candidate_program) == 0
+            {
+                return Some((soundfont_id, candidate_bank, candidate_program));
+            }
         }
     }
-
-    // A requested alternate bank may not exist in the priority-default SF.
-    // Prefer an exact preset from another loaded SF above, then use a safe GM
-    // Piano fallback rather than leaving the channel silently unassigned.
-    if allow_piano_fallback && (bank != 0 || program != 0) {
-        for &soundfont_id in soundfont_ids {
-            if soundfont_id < 0 { continue; }
-            if program_select(synth, channel, soundfont_id, 0, 0) == 0 {
-                return Some((soundfont_id, 0, 0));
+    if !allow_piano_fallback {
+        if let Some((soundfont_id, kit)) = drum_kit.filter(|(id, kit)| *kit != 0 && soundfont_ids.contains(id)) {
+            if (bank != 128 || kit != program) && program_select(synth, channel, soundfont_id, 128, kit) == 0 {
+                return Some((soundfont_id, 128, kit));
             }
         }
     }
     None
+}
+
+#[test]
+fn alternate_bank_fallback_keeps_the_automated_program() {
+    unsafe extern "C" fn select(
+        _synth: *mut c_void, _channel: c_int, soundfont: c_int, bank: c_int, program: c_int,
+    ) -> c_int {
+        match (soundfont, bank, program) {
+            (1, 0, 0) | (1, 0, 40) | (2, 8, 40) | (2, 128, 16) | (3, 128, 0) => 0,
+            _ => -1,
+        }
+    }
+    let synth = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(select_preset_with_fallback(select, synth, 0, &[1, 2], 8, 40, true, None), Some((2, 8, 40)));
+        assert_eq!(select_preset_with_fallback(select, synth, 0, &[1, 2], 24, 40, true, None), Some((1, 0, 40)));
+        assert_eq!(select_preset_with_fallback(select, synth, 0, &[1, 2], 24, 41, true, None), Some((1, 0, 0)));
+        assert_eq!(select_preset_with_fallback(select, synth, 9, &[1, 2], 256, 16, false, None), Some((2, 128, 16)));
+        assert_eq!(select_preset_with_fallback(select, synth, 9, &[1, 2], 256, 17, false, Some((2, 16))), Some((2, 128, 16)));
+        assert_eq!(select_preset_with_fallback(select, synth, 9, &[1, 2, 3], 256, 17, false, Some((2, 16))), Some((3, 128, 0)));
+        assert_eq!(select_preset_with_fallback(select, synth, 9, &[1], 256, 17, false, None), None);
+    }
 }
 
 /// Shared state used by FluidSynth's MIDI-player callback. The built-in player
@@ -305,6 +336,7 @@ fn midi_output_level_uses_one_gain_and_preserves_note_offs() {
 
 struct PlaybackRoutingContext {
     midi_output_level: MidiOutputLevel,
+    drum_kit_fallback: Arc<AtomicU64>,
     midi_timing: Arc<Scheduler>,
     synth: *mut c_void,
     synth_handle: SynthHandleMidiEvent,
@@ -347,6 +379,7 @@ fn uses_percussion_soundfont(channel: usize, detected_percussion: bool, percussi
 
 impl PlaybackRoutingContext {
     fn new(
+        drum_kit_fallback: Arc<AtomicU64>,
         midi_timing: Arc<Scheduler>,
         synth: *mut c_void,
         synth_handle: SynthHandleMidiEvent,
@@ -372,6 +405,7 @@ impl PlaybackRoutingContext {
         });
         Self {
             midi_output_level,
+            drum_kit_fallback,
             midi_timing,
             synth, synth_handle, program_select, unset_program,
             event_type, event_channel, event_control, event_value, event_program,
@@ -473,9 +507,11 @@ impl PlaybackRoutingContext {
             let bank_msb = if percussion { 1 } else { 0 };
             self.bank_msb[channel].store(bank_msb, Ordering::Release);
             self.bank_lsb[channel].store(0, Ordering::Release);
+            let midi_program = self.initial_programs[channel].load(Ordering::Acquire);
+            self.midi_programs[channel].store(midi_program, Ordering::Release);
             let initial_program = if self.instrument_override_enabled[channel].load(Ordering::Acquire) {
-                self.instrument_override_program[channel].load(Ordering::Acquire).clamp(0, 127)
-            } else { self.initial_programs[channel].load(Ordering::Acquire).clamp(0, 127) };
+                self.instrument_override_program[channel].load(Ordering::Acquire)
+            } else { midi_program };
             self.programs[channel].store(initial_program, Ordering::Release);
         }
     }
@@ -531,20 +567,19 @@ unsafe extern "C" fn route_midi_playback_event(data: *mut c_void, event: *mut c_
         for ch in 0..16 {
             context.bank_msb[ch].store(if context.is_percussion(ch) { 1 } else { 0 }, Ordering::Relaxed);
             context.bank_lsb[ch].store(0, Ordering::Relaxed);
-            let initial_program = if context.instrument_override_enabled[ch].load(Ordering::Acquire) {
-                context.instrument_override_program[ch].load(Ordering::Acquire).clamp(0, 127)
-            } else { context.initial_programs[ch].load(Ordering::Acquire).clamp(0, 127) };
-            context.programs[ch].store(initial_program, Ordering::Relaxed);
+            let midi_program = context.initial_programs[ch].load(Ordering::Acquire);
+            context.midi_programs[ch].store(midi_program, Ordering::Release);
+            let program = if context.instrument_override_enabled[ch].load(Ordering::Acquire) {
+                context.instrument_override_program[ch].load(Ordering::Acquire)
+            } else { midi_program };
+            context.programs[ch].store(program, Ordering::Relaxed);
             let sfid = context.preferred_soundfont_for_channel(ch);
             if sfid >= 0 {
                 let bank = context.bank_for(ch);
-                let program = if context.instrument_override_enabled[ch].load(Ordering::Acquire) {
-                    context.instrument_override_program[ch].load(Ordering::Acquire).clamp(0, 127)
-                } else { context.initial_programs[ch].load(Ordering::Acquire).clamp(0, 127) };
                 let (ids, count) = context.ordered_soundfont_ids(sfid);
                 let selected = select_preset_with_fallback(
                     context.program_select, context.synth, ch as c_int, &ids[..count], bank, program,
-                    !context.is_percussion(ch),
+                    !context.is_percussion(ch), read_drum_kit_fallback(&context.drum_kit_fallback),
                 );
                 if selected.is_none() {
                     if let Some(unset) = context.unset_program { let _ = unset(context.synth, ch as c_int); }
@@ -558,9 +593,8 @@ unsafe extern "C" fn route_midi_playback_event(data: *mut c_void, event: *mut c_
         let index = channel as usize;
         let external_handle = context.external_outputs[index].load(Ordering::Acquire);
         if external_handle != 0 {
-            if context.external_muted[index].load(Ordering::Acquire) { return 0; }
-            // Keep bank/program state current even while this channel is routed
-            // externally, so changing ports mid-song restores the right patch.
+            // Track bank/program changes even while muted, so unmuting or
+            // changing ports mid-song restores the current patch.
             if event_type == 0xB0 {
                 let controller = (context.event_control)(event as *const c_void);
                 let value = (context.event_value)(event as *const c_void).clamp(0, 127);
@@ -574,6 +608,7 @@ unsafe extern "C" fn route_midi_playback_event(data: *mut c_void, event: *mut c_
                 } else { midi_program };
                 context.programs[index].store(program, Ordering::Release);
             }
+            if context.external_muted[index].load(Ordering::Acquire) { return 0; }
             // A selected external port replaces FluidSynth for this channel.
             // Forward channel-voice messages as packed WinMM short messages.
             let data1 = match event_type {
@@ -647,7 +682,7 @@ unsafe extern "C" fn route_midi_playback_event(data: *mut c_void, event: *mut c_
                     let (ids, count) = context.ordered_soundfont_ids(soundfont_id);
                     let selected = select_preset_with_fallback(
                         context.program_select, context.synth, channel, &ids[..count], bank, program,
-                        !context.is_percussion(index),
+                        !context.is_percussion(index), read_drum_kit_fallback(&context.drum_kit_fallback),
                     );
                     if selected.is_none() {
                         if let Some(unset) = context.unset_program {
@@ -685,6 +720,7 @@ struct PeakReadings {
     monitor_send_percent: [AtomicU32; METER_CHANNELS],
     monitor_mode_enabled: AtomicBool,
     main_output_percent: AtomicU32,
+    song_gain: AtomicU32,
     callback_errors: AtomicU64,
 }
 
@@ -697,6 +733,7 @@ impl PeakReadings {
             monitor_send_percent: std::array::from_fn(|_| AtomicU32::new(0)),
             monitor_mode_enabled: AtomicBool::new(true),
             main_output_percent: AtomicU32::new(100),
+            song_gain: AtomicU32::new(1.0f32.to_bits()),
             callback_errors: AtomicU64::new(0),
         }
     }
@@ -918,6 +955,7 @@ struct AudioCallbackContext {
     presentation_clock: PresentationClock,
     synth_frame_offset: usize,
     readings: Arc<PeakReadings>,
+    song_gain: f32,
     monitor_ring: Arc<MonitorAudioRing>,
     main_delay: StereoDelayLine,
     main_delay_ms: Arc<AtomicU32>,
@@ -1059,6 +1097,20 @@ unsafe fn render_metered_audio_block(context: &mut AudioCallbackContext, frames:
     if !context.readings.monitor_mode_enabled.load(Ordering::Relaxed) {
         context.monitor_mix_left[..frames].copy_from_slice(&context.mix_left[..frames]);
         context.monitor_mix_right[..frames].copy_from_slice(&context.mix_right[..frames]);
+    }
+
+    // Fade both song mixes after reverb and chorus, before adding utility tones.
+    let target_gain = f32::from_bits(context.readings.song_gain.load(Ordering::Relaxed));
+    if context.song_gain != 1.0 || target_gain != 1.0 {
+        let gain_step = (target_gain - context.song_gain) / frames as f32;
+        for frame in 0..frames {
+            let gain = context.song_gain + gain_step * (frame + 1) as f32;
+            context.mix_left[frame] *= gain;
+            context.mix_right[frame] *= gain;
+            context.monitor_mix_left[frame] *= gain;
+            context.monitor_mix_right[frame] *= gain;
+        }
+        context.song_gain = target_gain;
     }
 
     // A short, low-level calibration tone is inserted at the same render frame
@@ -1496,8 +1548,11 @@ pub struct FluidSynthEngine {
     player: *mut c_void,
     soundfont_id: Option<i32>,
     loaded_soundfont_ids: Vec<i32>,
+    drum_kit_fallback: Arc<AtomicU64>,
     midi_loaded: bool,
     master_volume_percent: u16,
+    stop_fade: Option<(Instant, Duration)>,
+    stopped_seek_tick: Option<u64>,
     output_gain_db: f32,
     // Runtime FluidSynth IDs for the exact per-song channel assignments.
     // None means this channel has no explicit SoundFont assignment.
@@ -1717,6 +1772,7 @@ impl FluidSynthEngine {
                 synth,
                 process: api.synth_process,
                 readings: peak_readings.clone(),
+                song_gain: 1.0,
                 monitor_ring: monitor_ring.clone(),
                 main_delay: StereoDelayLine::new(output_sample_rate),
                 main_delay_ms: main_delay_ms.clone(),
@@ -1820,8 +1876,11 @@ impl FluidSynthEngine {
                 player: std::ptr::null_mut(),
                 soundfont_id: None,
                 loaded_soundfont_ids: Vec::new(),
+                drum_kit_fallback: Arc::new(AtomicU64::new(0)),
                 midi_loaded: false,
                 master_volume_percent: 200,
+                stop_fade: None,
+                stopped_seek_tick: None,
                 output_gain_db: 0.0,
                 channel_soundfont_ids: [None; 16],
                 percussion_soundfont_id: None,
@@ -1858,12 +1917,44 @@ impl FluidSynthEngine {
         unsafe {
             select_preset_with_fallback(
                 self.api.synth_program_select?, self.synth, channel as c_int, &ids,
-                bank, program, allow_piano_fallback,
+                bank, program, allow_piano_fallback, read_drum_kit_fallback(&self.drum_kit_fallback),
             )
         }
     }
 
+    fn find_drum_kit_fallback(&self) -> Option<(i32, i32)> {
+        let get_sfont = self.api.synth_get_sfont_by_id?;
+        let iter_start = self.api.sfont_iteration_start?;
+        let iter_next = self.api.sfont_iteration_next?;
+        let get_bank = self.api.preset_get_banknum?;
+        let get_program = self.api.preset_get_num?;
+        unsafe {
+            for &id in &self.loaded_soundfont_ids {
+                let soundfont = get_sfont(self.synth, id);
+                if soundfont.is_null() { continue; }
+                iter_start(soundfont);
+                loop {
+                    let preset = iter_next(soundfont);
+                    if preset.is_null() { break; }
+                    if get_bank(preset) == 128 {
+                        let program = get_program(preset);
+                        if (1..=127).contains(&program) {
+                            return Some((id, program));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn publish_soundfont_priority_order(&self) {
+        // Keep preset enumeration off the audio callback. Publish the ID
+        // and program together so a priority change cannot mix their values.
+        let kit = self.find_drum_kit_fallback().map_or(0, |(id, program)| {
+            ((id as u64 + 1) << 7) | program as u64
+        });
+        self.drum_kit_fallback.store(kit, Ordering::Release);
         if let Some(context) = self.routing_context.as_ref() {
             context.set_soundfont_priority_order(&self.loaded_soundfont_ids);
         }
@@ -2050,6 +2141,7 @@ impl FluidSynthEngine {
             "This FluidSynth DLL does not export fluid_synth_program_select; exact per-channel routing is unavailable.".to_string()
         })?;
         let mut routing = Box::new(PlaybackRoutingContext::new(
+            self.drum_kit_fallback.clone(),
             self.midi_timing.clone(),
             self.synth,
             self.api.synth_handle_midi_event,
@@ -2120,7 +2212,7 @@ impl FluidSynthEngine {
             let selected = unsafe {
                 select_preset_with_fallback(
                     context.program_select, context.synth, channel as c_int, &ids[..count], bank, program,
-                    !context.is_percussion(channel),
+                    !context.is_percussion(channel), read_drum_kit_fallback(&context.drum_kit_fallback),
                 )
             };
             if selected.is_none() {
@@ -2138,6 +2230,7 @@ impl FluidSynthEngine {
 
     pub fn play(&mut self) -> Result<(), String> {
         if self.player.is_null() { return Err("Load a MIDI file first.".into()); }
+        self.clear_stop_fade();
         // A previous playback pass may have changed bank/program state (for
         // example, a late-song bank select to bank 2). Restore each channel's
         // MIDI-load defaults before rebuilding its SoundFont preset. The MIDI
@@ -2162,6 +2255,7 @@ impl FluidSynthEngine {
             self.midi_timing.playing.store(false, Ordering::Release);
             return Err("FluidSynth could not start MIDI playback.".into());
         }
+        self.stopped_seek_tick = None;
         Ok(())
     }
 
@@ -2169,9 +2263,15 @@ impl FluidSynthEngine {
         if self.player.is_null() { return Err("No MIDI is loaded.".into()); }
         self.midi_timing.playing.store(false, Ordering::Release);
         let result = unsafe { (self.api.player_stop)(self.player) };
-        self.panic_external_midi();
+        let silence = if self.stop_fade.take().is_some() {
+            self.peak_readings.song_gain.store(0.0f32.to_bits(), Ordering::Relaxed);
+            self.panic_midi()
+        } else {
+            self.panic_external_midi();
+            Ok(())
+        };
         if result != 0 { return Err("FluidSynth reported an error while stopping playback.".into()); }
-        Ok(())
+        silence
     }
 
     /// Applies mixer values using MIDI CC7 (volume) and CC10 (pan).
@@ -2239,6 +2339,34 @@ impl FluidSynthEngine {
             * 10.0f32.powf(gain_db / 20.0);
         unsafe { (self.api.synth_set_gain)(self.synth, linear.clamp(0.0, 2.0)); }
         Ok(())
+    }
+
+    pub fn finish_stop_fade(&mut self) -> Result<(), String> {
+        if self.stop_fade.is_some() {
+            self.stop()?;
+            self.cancel_monitor_metronome();
+        }
+        Ok(())
+    }
+
+    pub fn stop_fade(&mut self, duration: Duration) -> Option<(Instant, Duration)> {
+        if self.stop_fade.is_none() && !duration.is_zero() {
+            self.stop_fade = Some((Instant::now(), duration));
+        }
+        self.stop_fade
+    }
+
+    pub fn update_stop_fade(&mut self, started: Instant, level: f32) -> bool {
+        if !self.stop_fade.is_some_and(|(active, _)| active == started) {
+            return false;
+        }
+        self.peak_readings.song_gain.store(level.to_bits(), Ordering::Relaxed);
+        true
+    }
+
+    fn clear_stop_fade(&mut self) {
+        self.stop_fade = None;
+        self.peak_readings.song_gain.store(1.0f32.to_bits(), Ordering::Relaxed);
     }
 
     /// Emergency MIDI panic: release sounding notes and sustain on every
@@ -2486,7 +2614,7 @@ impl FluidSynthEngine {
                 unsafe {
                     let selected = select_preset_with_fallback(
                         context.program_select, self.synth, channel as c_int,
-                        &ids[..count], bank, program, !context.is_percussion(index),
+                        &ids[..count], bank, program, !context.is_percussion(index), read_drum_kit_fallback(&context.drum_kit_fallback),
                     );
                     if selected.is_none() && count > 0 {
                         if let Some(unset) = context.unset_program { let _ = unset(self.synth, channel as c_int); }
@@ -2599,9 +2727,15 @@ impl FluidSynthEngine {
     pub fn set_channel_initial_program(&mut self, channel: u8, program: u8) -> Result<(), String> {
         if channel > 15 { return Err("MIDI channel must be between 1 and 16.".into()); }
         if let Some(context) = self.routing_context.as_ref() {
-            context.initial_programs[channel as usize].store(program.min(127) as i32, Ordering::Release);
-            context.programs[channel as usize].store(program.min(127) as i32, Ordering::Release);
-            context.midi_programs[channel as usize].store(program.min(127) as i32, Ordering::Release);
+            let index = channel as usize;
+            let program = i32::from(program.min(127));
+            context.initial_programs[index].store(program, Ordering::Release);
+            if !self.midi_timing.playing.load(Ordering::Acquire) {
+                context.midi_programs[index].store(program, Ordering::Release);
+                if !context.instrument_override_enabled[index].load(Ordering::Acquire) {
+                    context.programs[index].store(program, Ordering::Release);
+                }
+            }
         }
         Ok(())
     }
@@ -2610,8 +2744,6 @@ impl FluidSynthEngine {
         if channel > 15 { return Err("MIDI channel must be between 1 and 16.".into()); }
         let index = channel as usize;
         let context = self.routing_context.as_ref().ok_or("MIDI playback routing is not initialized.")?;
-        context.instrument_override_program[index].store(program.min(127) as i32, Ordering::Release);
-        context.instrument_override_enabled[index].store(enabled, Ordering::Release);
         let selected_program = if enabled { program.min(127) } else {
             context.midi_programs[index].load(Ordering::Acquire).clamp(0, 127) as u8
         };
@@ -2620,9 +2752,11 @@ impl FluidSynthEngine {
         if sfid >= 0 {
             let (ids, count) = context.ordered_soundfont_ids(sfid);
             let program_select = self.api.synth_program_select.ok_or("FluidSynth program selection is unavailable.")?;
-            let selected = unsafe { select_preset_with_fallback(program_select, self.synth, channel as c_int, &ids[..count], bank, selected_program as i32, !context.is_percussion(index)) };
+            let selected = unsafe { select_preset_with_fallback(program_select, self.synth, channel as c_int, &ids[..count], bank, selected_program as i32, !context.is_percussion(index), read_drum_kit_fallback(&context.drum_kit_fallback)) };
             if selected.is_none() { return Err(format!("No loaded SoundFont contains bank {} / program {} for channel {}.", bank, selected_program, channel + 1)); }
         }
+        context.instrument_override_program[index].store(program.min(127) as i32, Ordering::Release);
+        context.instrument_override_enabled[index].store(enabled, Ordering::Release);
         context.programs[index].store(selected_program as i32, Ordering::Release);
         if self.external_midi_handles[index] != 0 {
             send_external_midi_short(self.external_midi_handles[index], 0xC0u32 | channel as u32 | ((selected_program as u32) << 8));
@@ -2669,9 +2803,6 @@ impl FluidSynthEngine {
         self.channel_soundfont_ids[index] = Some(soundfont_id);
         if let Some(context) = self.routing_context.as_ref() {
             context.soundfont_ids[index].store(soundfont_id, Ordering::Release);
-            context.bank_msb[index].store((bank >> 7) & 0x7f, Ordering::Release);
-            context.bank_lsb[index].store(bank & 0x7f, Ordering::Release);
-            context.programs[index].store(program, Ordering::Release);
         }
         if active_preset.is_none() {
             if let Some(unset) = self.api.synth_unset_program {
@@ -2759,21 +2890,15 @@ impl FluidSynthEngine {
         self.channel_soundfont_ids[index] = None;
         if let Some(context) = self.routing_context.as_ref() {
             context.soundfont_ids[index].store(-1, Ordering::Release);
-            context.bank_msb[index].store((bank >> 7) & 0x7f, Ordering::Release);
-            context.bank_lsb[index].store(bank & 0x7f, Ordering::Release);
-            // Keep the MIDI-requested bank/program as routing state even if
-            // the active preset currently uses the Piano fallback. Later MIDI
-            // Program Changes must still try the original bank first.
-            context.programs[index].store(program, Ordering::Release);
         }
 
         if selected.is_none() {
             unsafe { let _ = unset(self.synth, channel as c_int); }
             let bank_label = if percussion && bank == 128 { "percussion bank 128".to_string() } else { format!("bank {}", bank) };
             return Err(format!(
-                "The priority-default SoundFont does not contain {} / program {} for channel {}. Alternate SoundFonts were checked{}; no GM Piano preset was available.",
+                "The priority-default SoundFont does not contain {} / program {} for channel {}. No {} was found in the loaded SoundFonts.",
                 bank_label, program, channel + 1,
-                if percussion { " and percussion-kit presets" } else { " and GM Piano fallback" },
+                if percussion { "fallback drum kit" } else { "fallback instrument" },
             ));
         }
         Ok(())
@@ -2818,10 +2943,18 @@ impl FluidSynthEngine {
 
     pub fn seek(&mut self, tick: u64) -> Result<(), String> {
         if self.player.is_null() { return Err("Load a MIDI file first.".into()); }
-        let tick = tick.min(i32::MAX as u64) as c_int;
+        let tick = tick.min(i32::MAX as u64);
         self.panic_external_midi();
-        let result = unsafe { (self.api.player_seek)(self.player, tick) };
+        let result = unsafe { (self.api.player_seek)(self.player, tick as c_int) };
         if result != 0 { return Err("FluidSynth could not seek to that MIDI position.".into()); }
+        // The native player applies a queued seek on its next playback callback.
+        // Report that position while stopped, when no such callback runs.
+        let total = self.total_ticks();
+        if self.stopped_seek_tick.is_some() || !self.midi_timing.playing.load(Ordering::Acquire)
+            || (total > 0 && self.current_tick() >= total)
+        {
+            self.stopped_seek_tick = Some(tick);
+        }
         Ok(())
     }
 
@@ -2837,6 +2970,8 @@ impl FluidSynthEngine {
         }
         self.panic_external_midi();
         self.midi_loaded = false;
+        self.stopped_seek_tick = None;
+        self.clear_stop_fade();
         // The player has been stopped and joined, so no callback can still be
         // using this userdata pointer.
         self.routing_context = None;
@@ -2844,7 +2979,7 @@ impl FluidSynthEngine {
     /// Current MIDI playback position in FluidSynth ticks.
     pub fn current_tick(&self) -> u64 {
         if self.player.is_null() { return 0; }
-        unsafe { (self.api.player_get_current_tick)(self.player).max(0) as u64 }
+        self.stopped_seek_tick.unwrap_or_else(|| unsafe { (self.api.player_get_current_tick)(self.player).max(0) as u64 })
     }
 
     /// Total MIDI duration in FluidSynth ticks.

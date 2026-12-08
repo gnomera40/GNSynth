@@ -1,0 +1,15 @@
+{
+  "Inter": "Inter, \"Segoe UI\", sans-serif",
+  "System": "system-ui, sans-serif",
+  "Roboto": "Roboto, Arial, sans-serif",
+  "Roboto Condensed": "\"Roboto Condensed\", \"Arial Narrow\", sans-serif",
+  "Arial": "Arial, sans-serif",
+  "Verdana": "Verdana, Geneva, sans-serif",
+  "Trebuchet": "\"Trebuchet MS\", sans-serif",
+  "Serif": "Georgia, serif",
+  "Times New Roman": "\"Times New Roman\", Times, serif",
+  "Monospace": "\"Courier New\", monospace",
+  "Nunito": "Nunito, sans-serif",
+  "Lora": "Lora, Georgia, serif",
+  "IBM Plex Mono": "\"IBM Plex Mono\", monospace"
+}

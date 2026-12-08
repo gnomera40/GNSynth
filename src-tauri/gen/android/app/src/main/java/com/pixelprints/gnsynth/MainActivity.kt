@@ -109,9 +109,14 @@ class MainActivity : TauriActivity() {
   private val sharedMidiPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
     val callbackId = pendingSharedMidiImport ?: return@registerForActivityResult
     pendingSharedMidiImport = null
+    if (uris.isEmpty()) {
+      sendPickerResult(callbackId, null, null)
+      return@registerForActivityResult
+    }
+    sendPickerImportStarted(callbackId)
     pickerExecutor.execute {
       try {
-        sendPickerResult(callbackId, if (uris.isEmpty()) null else importSharedMidiFiles(uris), null)
+        sendPickerResult(callbackId, importSharedMidiFiles(uris), null)
       } catch (error: Exception) {
         sendPickerResult(callbackId, null, error.message ?: "Could not import MIDI files.")
       }
@@ -161,6 +166,7 @@ class MainActivity : TauriActivity() {
         if (uri == null) {
           sendPickerResult(callbackId, null, null)
         } else {
+          sendPickerImportStarted(callbackId)
           pickerExecutor.execute {
             try {
               try {
@@ -188,6 +194,7 @@ class MainActivity : TauriActivity() {
         if (uri == null) {
           sendPickerResult(callbackId, null, null)
         } else {
+          sendPickerImportStarted(callbackId)
           pickerExecutor.execute {
             try {
               val localPath = copyMidiZip(uri)
@@ -207,6 +214,7 @@ class MainActivity : TauriActivity() {
         if (uri == null) {
           sendPickerResult(callbackId, null, null)
         } else {
+          sendPickerImportStarted(callbackId)
           pickerExecutor.execute {
             try {
               val localPath = copySoundFont(uri)
@@ -292,14 +300,16 @@ class MainActivity : TauriActivity() {
     fun isAlphaDiagnosticsEnabled(): Boolean = alphaDiagnostics.isEnabled()
 
     @JavascriptInterface
-    fun isAlphaDiagnosticsNoticePending(): Boolean = alphaDiagnostics.isNoticePending()
-
-    @JavascriptInterface
     fun setAlphaDiagnosticsEnabled(enabled: Boolean): Boolean = alphaDiagnostics.setEnabled(enabled)
 
     @JavascriptInterface
     fun reportAlphaStartup(report: String) {
       alphaDiagnostics.report(report)
+    }
+
+    @JavascriptInterface
+    fun reportUserName(name: String) {
+      alphaDiagnostics.reportUserName(name)
     }
 
     @JavascriptInterface
@@ -422,6 +432,11 @@ class MainActivity : TauriActivity() {
         soundFontPickerLauncher.launch(arrayOf("*/*"))
       }
     }
+  }
+
+  private fun sendPickerImportStarted(callbackId: String) {
+    val id = JSONObject.quote(callbackId)
+    pickerWebView?.evaluateJavascript("window.__gnsynthAndroidPickerImportStarted?.($id);", null)
   }
 
   private fun sendPickerResult(callbackId: String, path: String?, error: String?) {

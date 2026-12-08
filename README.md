@@ -34,6 +34,14 @@ npm.cmd run tauri -- android build --debug --apk --target aarch64
 
 Android offers the stock GNSynth MIDI library as a separate download. If you skip it at startup, open **Preferences → MIDI Library → Download Starter Library**. You can also import your own MIDI folder or ZIP archive.
 
+For a production APK with startup diagnostics, set `GNSYNTH_POSTHOG_PROJECT_TOKEN` to the PostHog project token in the build environment. Set `GNSYNTH_POSTHOG_REGION` to `EU` if the project uses EU hosting. The default is `US`.
+
+```powershell
+npm.cmd run tauri -- android build --apk --target aarch64
+```
+
+Configured release builds send a startup compatibility report automatically. Users can turn off **Share startup diagnostics** in **Preferences → General**.
+
 Publish production Android builds as version tags such as `v1.0.0`. Attach the signed ARM64 build as `GNSynth-android-arm64.apk` so the in-app check can identify Android releases. Sign every public APK with the same release key so existing installs can update in place.
 
 ## Third-party notices

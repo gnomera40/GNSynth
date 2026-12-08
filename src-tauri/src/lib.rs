@@ -21,7 +21,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex, MutexGuard, RwLock,
     },
     thread,
     time::{Duration, Instant},
@@ -38,6 +38,7 @@ struct AppState {
     engine: Arc<Mutex<Option<FluidSynthEngine>>>,
     db: Arc<Mutex<Connection>>,
     web_sessions: Arc<Mutex<HashMap<String, Instant>>>,
+    lan_font_family: Arc<RwLock<String>>,
     lyrics: Arc<RwLock<LyricTimeline>>,
     live: Arc<RwLock<LiveSnapshot>>,
     playing: Arc<AtomicBool>,
@@ -107,6 +108,51 @@ fn list_played_songs(state: State<'_, AppState>) -> Result<Vec<PlayedSong>, Stri
         Ok(PlayedSong { id, path: row.get(1)?, title: row.get(2)?, number: row.get(3)?, played_at: row.get(4)?, played_seconds })
     }).map_err(|err| err.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+}
+
+fn recent_songs(db: &Connection) -> rusqlite::Result<Vec<SongEntry>> {
+    let mut query = db.prepare(
+        "SELECT COALESCE(i.title, p.title), p.path, COALESCE(i.number, p.number)
+         FROM played_songs p
+         LEFT JOIN indexed_songs i ON i.path = p.path
+         WHERE p.id IN (SELECT MAX(id) FROM played_songs GROUP BY path)
+         ORDER BY p.id DESC
+         LIMIT 15",
+    )?;
+    let rows = query.query_map([], |row| Ok(SongEntry {
+        title: row.get(0)?,
+        path: row.get(1)?,
+        number: row.get(2)?,
+    }))?;
+    rows.collect()
+}
+
+#[tauri::command]
+fn list_recent_songs(state: State<'_, AppState>) -> Result<Vec<SongEntry>, String> {
+    let db = state.db.lock().map_err(|error| error.to_string())?;
+    recent_songs(&db).map_err(|error| error.to_string())
+}
+
+#[test]
+fn recent_songs_uses_latest_play_per_path_and_limits_results() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE played_songs (id INTEGER PRIMARY KEY, path TEXT, title TEXT, number TEXT);
+         CREATE TABLE indexed_songs (path TEXT PRIMARY KEY, title TEXT, number TEXT);"
+    ).unwrap();
+    for index in 1..=17 {
+        let path = format!("{index}.mid");
+        db.execute("INSERT INTO played_songs(path,title) VALUES (?1,?1)", [&path]).unwrap();
+    }
+    db.execute("INSERT INTO played_songs(path,title) VALUES ('2.mid','Older song replayed')", []).unwrap();
+    db.execute("INSERT INTO indexed_songs VALUES ('2.mid','Renamed song','2')", []).unwrap();
+
+    let songs = recent_songs(&db).unwrap();
+    let paths: Vec<_> = songs.iter().map(|song| song.path.as_str()).collect();
+    let expected = ["2.mid", "17.mid", "16.mid", "15.mid", "14.mid", "13.mid", "12.mid", "11.mid",
+        "10.mid", "9.mid", "8.mid", "7.mid", "6.mid", "5.mid", "4.mid"];
+    assert_eq!(paths, expected);
+    assert_eq!(songs[0].title, "Renamed song");
 }
 
 #[derive(Clone, Serialize)]
@@ -536,76 +582,54 @@ fn opening_midi_reverb(smf: &Smf<'_>) -> [u8; 16] {
 }
 
 fn detect_percussion_channels(smf: &Smf<'_>) -> [bool; 16] {
-    // Channel 10 is reserved for General MIDI percussion in automatic detection.
-    const DRUM_CHANNEL: usize = 9;
+    const GM_DRUM_CHANNEL: usize = 9;
+    const SECOND_DRUM_CHANNEL: usize = 10;
     let mut detected = [false; 16];
-    let mut guitar_channels = [false; 16];
-    let mut program_and_note_events = Vec::new();
+    let mut drum_notes = std::collections::HashSet::new();
+    let mut second_channel_notes = std::collections::HashSet::new();
 
     for track in &smf.tracks {
         let mut tick = 0u64;
-        let mut channel_prefix = None;
-        let mut guitar_track_name = false;
-        let mut note_channels = 0u16;
         for event in track {
             tick += u64::from(event.delta.as_int());
             match &event.kind {
-                TrackEventKind::Meta(MetaMessage::MidiChannel(channel)) => {
-                    channel_prefix = Some(channel.as_int() as usize);
-                }
-                TrackEventKind::Meta(MetaMessage::TrackName(name) | MetaMessage::InstrumentName(name))
-                    if name.windows(6).any(|word| word.eq_ignore_ascii_case(b"GUITAR")) =>
-                {
-                    if let Some(channel) = channel_prefix {
-                        guitar_channels[channel] = true;
-                    } else {
-                        guitar_track_name = true;
-                    }
-                }
                 TrackEventKind::SysEx(bytes) => {
                     if let Some(channel) = percussion_sysex_channel(bytes) {
                         detected[channel] = true;
                     }
                 }
-                // Yamaha XG reserves these Bank Select MSB values for kits.
+                // XG kit banks are a stronger signal than the GM name of a
+                // program number, which means something else in a drum bank.
                 TrackEventKind::Midi { channel, message: MidiMessage::Controller { controller, value } }
                     if controller.as_int() == 0 && matches!(value.as_int(), 126 | 127) =>
                 {
-                    detected[channel.as_int() as usize] = true;
+                    detected[usize::from(channel.as_int())] = true;
                 }
-                TrackEventKind::Midi { channel, message: MidiMessage::ProgramChange { program } } => {
-                    program_and_note_events.push((tick, channel.as_int() as usize, Some(program.as_int())));
-                }
-                TrackEventKind::Midi { channel, message: MidiMessage::NoteOn { vel, .. } }
+                TrackEventKind::Midi { channel, message: MidiMessage::NoteOn { key, vel } }
                     if vel.as_int() > 0 =>
                 {
-                    note_channels |= 1 << channel.as_int();
-                    program_and_note_events.push((tick, channel.as_int() as usize, None));
+                    let note = (tick, key.as_int());
+                    match usize::from(channel.as_int()) {
+                        GM_DRUM_CHANNEL if (35..=81).contains(&key.as_int()) => { drum_notes.insert(note); }
+                        SECOND_DRUM_CHANNEL => { second_channel_notes.insert(note); }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
         }
-        // An unscoped track name can identify a channel only in a single-channel part.
-        if guitar_track_name && note_channels.is_power_of_two() {
-            guitar_channels[note_channels.trailing_zeros() as usize] = true;
-        }
     }
 
-    // Program changes supply the instrument names shown in the mixer. Only
-    // count guitar programs that actually play notes in the song.
-    let mut programs = [0; 16];
-    program_and_note_events.sort_by_key(|&(tick, _, _)| tick);
-    for (_, channel, change) in program_and_note_events {
-        if let Some(change) = change {
-            programs[channel] = change;
-        } else if GM_PROGRAMS[usize::from(programs[channel])].contains("GUITAR") {
-            guitar_channels[channel] = true;
-        }
+    // Some exports duplicate the GM drum part on channel 11 without emitting
+    // bank or part-mode events. Look for repeated exact matches of tick and key.
+    if !detected[SECOND_DRUM_CHANNEL] {
+        let matching_hits: std::collections::HashSet<_> = second_channel_notes.iter()
+            .filter(|note| drum_notes.contains(note)).map(|&(tick, _)| tick).collect();
+        let matched_notes = second_channel_notes.intersection(&drum_notes).count();
+        detected[SECOND_DRUM_CHANNEL] = matching_hits.len() >= 4
+            && matched_notes * 4 >= second_channel_notes.len() * 3;
     }
-    for (percussion, guitar) in detected.iter_mut().zip(guitar_channels) {
-        *percussion &= !guitar;
-    }
-    detected[DRUM_CHANNEL] = true;
+    detected[GM_DRUM_CHANNEL] = true;
     detected
 }
 
@@ -634,7 +658,7 @@ fn percussion_detection_uses_midi_signals_instead_of_track_names() {
 }
 
 #[test]
-fn guitar_names_override_percussion_detection_except_on_channel_ten() {
+fn guitar_names_do_not_override_percussion_bank_select() {
     use midly::{Format, Header, TrackEvent};
 
     let event = |kind| TrackEvent { delta: 0.into(), kind };
@@ -656,13 +680,12 @@ fn guitar_names_override_percussion_detection_except_on_channel_ten() {
         event(TrackEventKind::SysEx(&[0x43, 0x10, 0x4c, 0x08, 11, 0x07, 1, 0xf7])),
     ]);
     let mut expected = [false; 16];
-    expected[9] = true;
-    expected[11] = true;
+    expected[9..12].fill(true);
     assert_eq!(detect_percussion_channels(&smf), expected);
 }
 
 #[test]
-fn guitar_programs_override_percussion_detection_except_on_channel_ten() {
+fn guitar_program_numbers_do_not_override_percussion_bank_select() {
     use midly::{Format, Header, TrackEvent};
 
     let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(480.into())));
@@ -683,7 +706,28 @@ fn guitar_programs_override_percussion_detection_except_on_channel_ten() {
     });
     let detected = detect_percussion_channels(&smf);
     assert!(detected[9]);
-    assert!(!detected[10]);
+    assert!(detected[10]);
+    smf.tracks[1].remove(0);
+    assert!(!detect_percussion_channels(&smf)[10]);
+}
+
+#[test]
+fn channel_eleven_can_follow_duplicated_drum_hits_without_kit_metadata() {
+    use midly::{Format, Header, TrackEvent};
+
+    let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(480.into())));
+    for channel in [9, 10] {
+        smf.tracks.push([36, 42, 38, 42].into_iter().map(|key| TrackEvent {
+            delta: 120.into(),
+            kind: TrackEventKind::Midi {
+                channel: channel.into(),
+                message: MidiMessage::NoteOn { key: key.into(), vel: 100.into() },
+            },
+        }).collect());
+    }
+    assert!(detect_percussion_channels(&smf)[10]);
+    smf.tracks[1][0].delta = 121.into();
+    assert!(!detect_percussion_channels(&smf)[10]);
 }
 
 fn detect_bass_channels(smf: &Smf<'_>) -> [bool; 16] {
@@ -829,8 +873,12 @@ fn instrument_names_at(timeline: &LyricTimeline, tick: u64) -> Vec<String> {
         programs[cue.channel as usize] = cue.program.min(127);
     }
     (0..16).map(|channel| {
-        if channel == 9 && timeline.percussion_channels[channel] { "STANDARD KIT".to_string() }
-        else { GM_PROGRAMS[programs[channel] as usize].to_string() }
+        let program = programs[channel];
+        if timeline.percussion_channels[channel] {
+            if program == 0 { "STANDARD KIT".to_string() } else { format!("DRUM KIT {}", u16::from(program) + 1) }
+        } else {
+            GM_PROGRAMS[program as usize].to_string()
+        }
     }).collect()
 }
 
@@ -1457,31 +1505,37 @@ fn set_audio_output_devices(
 }
 
 #[tauri::command]
-fn reset_audio_engine(main_device_id: Option<String>, monitor_device_id: Option<String>, automatic_output: Option<bool>, state: State<'_, AppState>) -> Result<String, String> {
-    let mut slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
-    state.playing.store(false, Ordering::Release);
-    update_play_duration(&state.db, &state.active_play, true);
-    if let Some(engine) = slot.as_mut() {
-        let _ = engine.stop();
-        engine.cancel_monitor_metronome();
-    }
-    // Dropping the old engine stops both audio streams before its FluidSynth
-    // synth/settings and callback context are released.
-    *slot = None;
+async fn reset_audio_engine(main_device_id: Option<String>, monitor_device_id: Option<String>, automatic_output: Option<bool>, fade_ms: Option<u64>, app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (mut slot, canceled) = fade_playback(&state.engine, &state.playing, fade_ms)?;
+        if canceled && state.playing.load(Ordering::Relaxed) {
+            return Err("Audio engine reset canceled by a playback change.".into());
+        }
+        state.playing.store(false, Ordering::Release);
+        update_play_duration(&state.db, &state.active_play, true);
+        if let Some(engine) = slot.as_mut() {
+            let _ = engine.stop();
+            engine.cancel_monitor_metronome();
+        }
+        // Dropping the old engine stops both audio streams before its FluidSynth
+        // synth/settings and callback context are released.
+        *slot = None;
 
-    let mut engine = FluidSynthEngine::new(main_device_id.as_deref(), monitor_device_id.as_deref(), automatic_output.unwrap_or(false))?;
-    let master_volume = *state.master_volume.lock().map_err(|_| "Master volume lock poisoned".to_string())?;
-    let output_gain_db = *state.output_gain_db.lock().map_err(|_| "Output gain lock poisoned".to_string())?;
-    let main_delay = *state.main_output_delay_ms.lock().map_err(|_| "Main delay setting lock poisoned".to_string())?;
-    let monitor_delay = *state.monitor_output_delay_ms.lock().map_err(|_| "Monitor delay setting lock poisoned".to_string())?;
-    engine.set_master_volume(master_volume, output_gain_db)?;
-    engine.set_output_delays(main_delay, monitor_delay)?;
-    engine.set_midi_timing_trim(*state.midi_timing_trim_ms.lock().map_err(|error| error.to_string())?);
+        let mut engine = FluidSynthEngine::new(main_device_id.as_deref(), monitor_device_id.as_deref(), automatic_output.unwrap_or(false))?;
+        let master_volume = *state.master_volume.lock().map_err(|_| "Master volume lock poisoned".to_string())?;
+        let output_gain_db = *state.output_gain_db.lock().map_err(|_| "Output gain lock poisoned".to_string())?;
+        let main_delay = *state.main_output_delay_ms.lock().map_err(|_| "Main delay setting lock poisoned".to_string())?;
+        let monitor_delay = *state.monitor_output_delay_ms.lock().map_err(|_| "Monitor delay setting lock poisoned".to_string())?;
+        engine.set_master_volume(master_volume, output_gain_db)?;
+        engine.set_output_delays(main_delay, monitor_delay)?;
+        engine.set_midi_timing_trim(*state.midi_timing_trim_ms.lock().map_err(|error| error.to_string())?);
 
-    let restored = restore_soundfont_library(&state, &mut engine)?;
-    *state.soundfonts.lock().map_err(|_| "SoundFont list lock poisoned".to_string())? = restored.clone();
-    *slot = Some(engine);
-    Ok(format!("FluidSynth engine reset successfully. Restored {} SoundFont(s).", restored.len()))
+        let restored = restore_soundfont_library(&state, &mut engine)?;
+        *state.soundfonts.lock().map_err(|_| "SoundFont list lock poisoned".to_string())? = restored.clone();
+        *slot = Some(engine);
+        Ok(format!("FluidSynth engine reset successfully. Restored {} SoundFont(s).", restored.len()))
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1566,23 +1620,26 @@ fn set_percussion_soundfont(path: Option<String>, state: State<'_, AppState>) ->
 }
 
 #[tauri::command]
-fn load_soundfont(path: String, state: State<'_, AppState>) -> Result<String, String> {
-    let mut slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
-    let engine = slot.as_mut().ok_or("Initialize the audio engine first")?;
-    let mut loaded = state.soundfonts.lock().map_err(|_| "SoundFont list lock poisoned".to_string())?;
-    if loaded.iter().any(|item| item.path == path) { return Err("This SoundFont is already in the library.".into()); }
-    let db = state.db.lock().map_err(|_| "Database lock poisoned".to_string())?;
-    let priority: usize = db.query_row("SELECT COALESCE(MAX(priority), 0) + 1 FROM soundfont_library", [], |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    let preferred = read_percussion_soundfont(&db)?;
-    let id = engine.load_soundfont(&path)?;
-    if let Err(error) = db.execute("INSERT INTO soundfont_library(path, priority) VALUES(?1, ?2)", params![path, priority]) {
-        let _ = engine.unload_soundfont(id, None);
-        return Err(format!("Could not save the SoundFont library entry: {error}"));
-    }
-    loaded.push(SoundFontEntry { id: Some(id), path, priority });
-    apply_percussion_soundfont(engine, &loaded, preferred.as_deref());
-    Ok(format!("SoundFont loaded successfully (ID {}, priority {}).", id, priority))
+async fn load_soundfont(path: String, app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
+        let engine = slot.as_mut().ok_or("Initialize the audio engine first")?;
+        let mut loaded = state.soundfonts.lock().map_err(|_| "SoundFont list lock poisoned".to_string())?;
+        if loaded.iter().any(|item| item.path == path) { return Err("This SoundFont is already in the library.".into()); }
+        let db = state.db.lock().map_err(|_| "Database lock poisoned".to_string())?;
+        let priority: usize = db.query_row("SELECT COALESCE(MAX(priority), 0) + 1 FROM soundfont_library", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let preferred = read_percussion_soundfont(&db)?;
+        let id = engine.load_soundfont(&path)?;
+        if let Err(error) = db.execute("INSERT INTO soundfont_library(path, priority) VALUES(?1, ?2)", params![path, priority]) {
+            let _ = engine.unload_soundfont(id, None);
+            return Err(format!("Could not save the SoundFont library entry: {error}"));
+        }
+        loaded.push(SoundFontEntry { id: Some(id), path, priority });
+        apply_percussion_soundfont(engine, &loaded, preferred.as_deref());
+        Ok(format!("SoundFont loaded successfully (ID {}, priority {}).", id, priority))
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1639,7 +1696,7 @@ async fn get_midi_durations(song_paths: Vec<String>) -> Result<HashMap<String, f
 }
 
 #[tauri::command]
-async fn load_midi(path: String, state: State<'_, AppState>) -> Result<String, String> {
+async fn load_midi(path: String, fade_ms: Option<u64>, reset_song: Option<bool>, state: State<'_, AppState>) -> Result<String, String> {
     // MIDI parsing and FluidSynth's native player_add can take noticeable time.
     // Run the complete load operation on a blocking worker so WebView rendering
     // and the React loading state remain responsive instead of turning gray.
@@ -1676,13 +1733,22 @@ async fn load_midi(path: String, state: State<'_, AppState>) -> Result<String, S
         // the old timeline stopped before waiting for FluidSynth to stop/join
         // its player, so the UI/auto-advance loop cannot continue treating the
         // previous song as active during the load.
-        let mut slot = engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
+        let (mut slot, canceled) = fade_playback(&engine, &playing, fade_ms)?;
+        if canceled && playing.load(Ordering::Relaxed) {
+            return Err("Song load canceled by a playback change.".into());
+        }
+        let reset_song = reset_song.unwrap_or(false);
+        if reset_song && lyrics.read().map_err(|_| "Lyrics lock poisoned".to_string())?.song_path != timeline.song_path {
+            return Err("The current song changed before it could be reset.".into());
+        }
         playing.store(false, Ordering::Release);
         update_play_duration(&db, &active_play, true);
         if let Ok(mut snapshot) = live.write() { snapshot.playing = false; }
         let load_result = {
             let engine = slot.as_mut().ok_or("Initialize the audio engine first")?;
-            engine.load_midi(&resolved_path, detected_percussion, midi_output_level)
+            engine.finish_stop_fade().and_then(|()| {
+                engine.load_midi(&resolved_path, detected_percussion, midi_output_level)
+            })
         };
         if let Err(error) = load_result {
             let empty = LyricTimeline::default();
@@ -1692,6 +1758,11 @@ async fn load_midi(path: String, state: State<'_, AppState>) -> Result<String, S
             return Err(error);
         }
 
+        let reset_result = if reset_song {
+            clear_song_settings(&db, &timeline.song_path)
+        } else {
+            Ok(())
+        };
         *tempo_override.lock().map_err(|_| "Tempo state lock poisoned".to_string())? = None;
         let count = timeline.cues.len();
         let title = timeline.song_title.clone();
@@ -1700,6 +1771,7 @@ async fn load_midi(path: String, state: State<'_, AppState>) -> Result<String, S
         *live.write().map_err(|_| "Live state lock poisoned".to_string())? =
             snapshot_at(&timeline, 0, false, None);
 
+        reset_result?;
         if count == 0 {
             Ok(format!("MIDI loaded: {}. No embedded MIDI lyrics were found (or timing is unsupported).", title))
         } else {
@@ -1822,15 +1894,54 @@ fn panic_midi(state: State<'_, AppState>) -> Result<String, String> {
     }
 }
 
+// Hold the engine lock on return so the caller can replace or stop the player
+// without another transport command starting playback between those operations.
+fn fade_playback<'a>(
+    engine: &'a Mutex<Option<FluidSynthEngine>>,
+    playing: &AtomicBool,
+    fade_ms: Option<u64>,
+) -> Result<(MutexGuard<'a, Option<FluidSynthEngine>>, bool), String> {
+    let mut slot = engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
+    if playing.load(Ordering::Relaxed) {
+        let requested = Duration::from_millis(fade_ms.unwrap_or(0).min(4000));
+        if let Some((started, fade)) = slot.as_mut().and_then(|engine| engine.stop_fade(requested)) {
+            loop {
+                drop(slot);
+                thread::sleep(Duration::from_millis(10).min(fade.saturating_sub(started.elapsed())));
+                slot = engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
+                let elapsed = started.elapsed();
+                let level = 1.0 - (elapsed.as_secs_f32() / fade.as_secs_f32()).min(1.0);
+                if !slot.as_mut().is_some_and(|engine| engine.update_stop_fade(started, level)) {
+                    return Ok((slot, true));
+                }
+                if elapsed >= fade || !playing.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((slot, false))
+}
+
 #[tauri::command]
-fn stop_midi(state: State<'_, AppState>) -> Result<String, String> {
-    let mut slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
-    let engine = slot.as_mut().ok_or("Initialize the audio engine first")?;
-    engine.stop()?;
-    engine.cancel_monitor_metronome();
-    state.playing.store(false, Ordering::Relaxed);
-    update_play_duration(&state.db, &state.active_play, true);
-    Ok("Playback stopped.".into())
+async fn stop_midi(fade_ms: Option<u64>, app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (mut slot, canceled) = fade_playback(&state.engine, &state.playing, fade_ms)?;
+        if canceled {
+            return Ok(if state.playing.load(Ordering::Relaxed) {
+                "Stop fade canceled by a playback change."
+            } else {
+                "Playback stopped."
+            }.into());
+        }
+        let engine = slot.as_mut().ok_or("Initialize the audio engine first")?;
+        engine.stop()?;
+        engine.cancel_monitor_metronome();
+        state.playing.store(false, Ordering::Relaxed);
+        update_play_duration(&state.db, &state.active_play, true);
+        Ok("Playback stopped.".into())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1950,8 +2061,10 @@ fn resolve_midi_path(path: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn scan_midi_zip(archive_path: String, state: State<'_, AppState>) -> Result<Vec<SongEntry>, String> {
-    index_midi_zip(&archive_path, &state.db, false)
+async fn scan_midi_zip(archive_path: String, state: State<'_, AppState>) -> Result<Vec<SongEntry>, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || index_midi_zip(&archive_path, &db, false))
+        .await.map_err(|error| format!("MIDI indexing worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -2037,8 +2150,10 @@ fn index_midi_zip(archive_path: &str, db: &Mutex<Connection>, bundled: bool) -> 
 }
 
 #[tauri::command]
-fn scan_midi_library(directory: String, state: State<'_, AppState>) -> Result<Vec<SongEntry>, String> {
-    index_midi_folder(&directory, &state.db, false)
+async fn scan_midi_library(directory: String, state: State<'_, AppState>) -> Result<Vec<SongEntry>, String> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || index_midi_folder(&directory, &db, false))
+        .await.map_err(|error| format!("MIDI indexing worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -2370,6 +2485,41 @@ fn import_all_song_states_file(path: String, state: State<'_, AppState>) -> Resu
     let count = backup.songs.len();
     tx.commit().map_err(|e| e.to_string())?;
     Ok(format!("Imported settings for {count} songs from {}. Load a song to apply its restored settings.", path))
+}
+
+fn clear_song_settings(db: &Mutex<Connection>, song_key: &str) -> Result<(), String> {
+    let mut db = db.lock().map_err(|_| "Database lock poisoned".to_string())?;
+    let tx = db.transaction().map_err(|error| error.to_string())?;
+    for statement in [
+        "DELETE FROM mixer_profiles WHERE song_key=?1",
+        "DELETE FROM song_soundfont_profiles WHERE song_key=?1",
+        "DELETE FROM song_percussion_profiles WHERE song_key=?1",
+        "DELETE FROM song_playback_profiles WHERE song_key=?1",
+    ] {
+        tx.execute(statement, [song_key]).map_err(|error| error.to_string())?;
+    }
+    tx.commit().map_err(|error| error.to_string())
+}
+
+#[test]
+fn clearing_song_settings_leaves_other_songs_intact() {
+    let db = Mutex::new(Connection::open_in_memory().unwrap());
+    let tables = ["mixer_profiles", "song_soundfont_profiles", "song_percussion_profiles", "song_playback_profiles"];
+    for table in tables {
+        db.lock().unwrap().execute_batch(&format!(
+            "CREATE TABLE {table} (song_key TEXT PRIMARY KEY);
+             INSERT INTO {table} VALUES ('current.mid'), ('other.mid');"
+        )).unwrap();
+    }
+
+    clear_song_settings(&db, "current.mid").unwrap();
+
+    for table in tables {
+        let remaining: String = db.lock().unwrap().query_row(
+            &format!("SELECT group_concat(song_key) FROM {table}"), [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(remaining, "other.mid", "{table}");
+    }
 }
 
 #[tauri::command]
@@ -2901,11 +3051,21 @@ fn local_ipv4() -> String {
         .unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
-const LIVE_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><meta name="theme-color" content="#1f1f1f"><title>GNSynth Live</title><link rel="icon" type="image/png" href="/logo.png"><style>
+const LIVE_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><meta name="theme-color" content="#1f1f1f"><title>GNSynth Live</title><link rel="icon" type="image/png" href="/logo.png"><link rel="stylesheet" href="/fonts/gnsynth.css"><style>
 .remote-logo{position:fixed;top:max(10px,env(safe-area-inset-top));left:max(10px,env(safe-area-inset-left));width:clamp(36px,8vw,56px);height:auto;border-radius:9px}
-*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#1f1f1f;color:#eef4fb;font-family:Arial,sans-serif;overscroll-behavior:none}body{display:grid;place-items:center}main{width:min(1000px,100%);height:100dvh;max-height:100dvh;padding:clamp(12px,3vw,26px);display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;overflow:hidden}.song{color:#aaa;margin:0 0 clamp(12px,3vh,26px);font-size:clamp(12px,2vw,15px);max-width:94vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.previous,.next,.current{color:#fff;font-size:clamp(30px,6vw,68px);font-weight:800;line-height:1.2;min-height:1.2em;margin:clamp(8px,1.8vh,16px) 0;max-width:96vw;overflow-wrap:anywhere}.next{opacity:1}.word-highlight{color:#ed8627}.beat-rail{display:flex;justify-content:center;gap:7px;height:12px;margin:0 auto 14px}.beat-rail span{width:22px;height:3px;border-radius:2px;background:#48515b}.beat-rail span.beat-active{background:#ed8627}.progress{height:4px;background:#333;border-radius:9px;margin:14px auto;width:min(520px,82vw);overflow:hidden;flex:none}.bar{height:100%;background:#ed8627;width:0}.status{color:#aaa;font-size:11px;margin:10px 0 0;flex:none}.toolbar{display:none;position:fixed;left:0;right:0;bottom:max(14px,env(safe-area-inset-bottom));z-index:5;align-items:center;justify-content:center;gap:8px;margin:0;padding:8px 12px}.toolbar button{width:42px;height:38px;padding:0;font-size:18px}.btn,button{background:#ed8627;color:#171717;border:0;border-radius:8px;padding:9px 12px;font-weight:700;cursor:pointer;touch-action:manipulation}.secondary{background:#414141;color:#fff}.icon-btn{background:#353535;color:#fff;border:1px solid #555;border-radius:9px}.login-trigger{display:block;position:fixed;left:50%;bottom:max(14px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:5;min-height:38px;min-width:112px;padding:9px 16px;font-size:12px;letter-spacing:.04em}.modal-backdrop{display:none;position:fixed;inset:0;z-index:20;background:#000b;padding:14px;align-items:center;justify-content:center}.modal-backdrop.open{display:flex}.modal{width:min(480px,100%);max-height:min(86dvh,760px);overflow:auto;overscroll-behavior:contain;background:#292929;border:1px solid #555;border-radius:15px;padding:16px;text-align:left;box-shadow:0 20px 70px #0009}.modal h3{margin:0;color:#ed8627;font-size:14px;letter-spacing:.04em}.modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}.close-btn{width:32px;height:30px;padding:0;background:#414141;color:#fff;font-size:18px}.field{width:100%;background:#181818;color:#fff;border:1px solid #555;border-radius:8px;padding:11px;font-size:16px}.modal-actions{display:flex;gap:8px;margin-top:10px}.modal-actions button{flex:1;min-height:38px}.err{color:#ff8b8b;font-size:12px;min-height:16px;margin-top:8px}.songitem{display:flex;align-items:center;gap:10px;width:100%;background:#383838;color:#fff;margin:5px 0;padding:7px 8px;min-height:42px;font-size:13px}.song-actions{display:flex;gap:5px}.songitem-title{flex:1;min-width:0;text-align:left;overflow-wrap:anywhere}.song-load{flex:none;min-width:44px;min-height:34px;padding:7px}.playlist-heading{color:#ed8627;font-weight:bold;margin:12px 0 6px;font-size:12px}.control{margin:14px 0}.control label{display:flex;justify-content:space-between;color:#ddd;font-size:12px;margin-bottom:7px}.control input{width:100%;min-height:28px;accent-color:#ed8627}.empty{color:#aaa;font-size:13px;padding:12px 2px}.modal .row{display:flex;gap:8px;align-items:center}.login-modal .row{flex-direction:column;align-items:stretch}@media(max-width:600px){main{padding:10px 12px}.song{margin-bottom:12px;font-size:12px}.previous,.next,.current{font-size:clamp(28px,8vw,44px);margin:8px 0;line-height:1.22}.beat-rail{margin-bottom:10px}.progress{width:92vw;margin:12px auto}.status{font-size:10px;margin-top:8px}.toolbar{margin-top:12px;gap:7px}.toolbar button{width:40px;height:36px}.modal{padding:14px;border-radius:13px}.songitem{flex-wrap:wrap;gap:6px}.songitem-title{flex-basis:100%}.control{margin:12px 0}.control input{min-height:32px}}
+*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#1f1f1f;color:#eef4fb;font-family:var(--app-font,Inter,"Segoe UI",sans-serif);overscroll-behavior:none}body{display:grid;place-items:center}main{width:min(1000px,100%);height:100dvh;max-height:100dvh;padding:clamp(12px,3vw,26px);display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;overflow:hidden}.song{color:#aaa;margin:0 0 clamp(12px,3vh,26px);font-size:clamp(12px,2vw,15px);max-width:94vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.previous,.next,.current{color:#fff;font-size:clamp(30px,6vw,68px);font-weight:800;line-height:1.2;min-height:1.2em;margin:clamp(8px,1.8vh,16px) 0;max-width:96vw;overflow-wrap:anywhere}.next{opacity:1}.word-highlight{color:#ed8627}.beat-rail{display:flex;justify-content:center;gap:7px;height:12px;margin:0 auto 14px}.beat-rail span{width:22px;height:3px;border-radius:2px;background:#48515b}.beat-rail span.beat-active{background:#ed8627}.progress{height:4px;background:#333;border-radius:9px;margin:14px auto;width:min(520px,82vw);overflow:hidden;flex:none}.bar{height:100%;background:#ed8627;width:0}.status{color:#aaa;font-size:11px;margin:10px 0 0;flex:none}.toolbar{display:none;position:fixed;left:0;right:0;bottom:max(14px,env(safe-area-inset-bottom));z-index:5;align-items:center;justify-content:center;gap:8px;margin:0;padding:8px 12px}.toolbar button{width:42px;height:38px;padding:0;font-size:18px}.btn,button{background:#ed8627;color:#171717;border:0;border-radius:8px;padding:9px 12px;font-weight:700;cursor:pointer;touch-action:manipulation}.secondary{background:#414141;color:#fff}.icon-btn{background:#353535;color:#fff;border:1px solid #555;border-radius:9px}.login-trigger{display:block;position:fixed;left:50%;bottom:max(14px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:5;min-height:38px;min-width:112px;padding:9px 16px;font-size:12px;letter-spacing:.04em}.modal-backdrop{display:none;position:fixed;inset:0;z-index:20;background:#000b;padding:14px;align-items:center;justify-content:center}.modal-backdrop.open{display:flex}.modal{width:min(480px,100%);max-height:min(86dvh,760px);overflow:auto;overscroll-behavior:contain;background:#292929;border:1px solid #555;border-radius:15px;padding:16px;text-align:left;box-shadow:0 20px 70px #0009}.modal h3{margin:0;color:#ed8627;font-size:14px;letter-spacing:.04em}.modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}.close-btn{width:32px;height:30px;padding:0;background:#414141;color:#fff;font-size:18px}.field{width:100%;background:#181818;color:#fff;border:1px solid #555;border-radius:8px;padding:11px;font-size:16px}.modal-actions{display:flex;gap:8px;margin-top:10px}.modal-actions button{flex:1;min-height:38px}.err{color:#ff8b8b;font-size:12px;min-height:16px;margin-top:8px}.songitem{display:flex;align-items:center;gap:10px;width:100%;background:#383838;color:#fff;margin:5px 0;padding:7px 8px;min-height:42px;font-size:13px}.song-actions{display:flex;gap:5px}.songitem-title{flex:1;min-width:0;text-align:left;overflow-wrap:anywhere}.song-load{flex:none;min-width:44px;min-height:34px;padding:7px}.playlist-heading{color:#ed8627;font-weight:bold;margin:12px 0 6px;font-size:12px}.control{margin:14px 0}.control label{display:flex;justify-content:space-between;color:#ddd;font-size:12px;margin-bottom:7px}.control input{width:100%;min-height:28px;accent-color:#ed8627}.empty{color:#aaa;font-size:13px;padding:12px 2px}.modal .row{display:flex;gap:8px;align-items:center}.login-modal .row{flex-direction:column;align-items:stretch}@media(max-width:600px){main{padding:10px 12px}.song{margin-bottom:12px;font-size:12px}.previous,.next,.current{font-size:clamp(28px,8vw,44px);margin:8px 0;line-height:1.22}.beat-rail{margin-bottom:10px}.progress{width:92vw;margin:12px auto}.status{font-size:10px;margin-top:8px}.toolbar{margin-top:12px;gap:7px}.toolbar button{width:40px;height:36px}.modal{padding:14px;border-radius:13px}.songitem{flex-wrap:wrap;gap:6px}.songitem-title{flex-basis:100%}.control{margin:12px 0}.control input{min-height:32px}}
+button,input,select,textarea{font-family:inherit}
+.theme-toggle{position:fixed;top:max(10px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));z-index:6}
+:root[data-theme="light"]{color-scheme:light}
+:root[data-theme="light"],:root[data-theme="light"] body{background:#f2f4f7;color:#202832}
+:root[data-theme="light"] :is(.current,.next,.previous,.control label){color:#202832}
+:root[data-theme="light"] :is(.song,.status,.empty){color:#49596a}
+:root[data-theme="light"] :is(.modal,.field,.songitem,.close-btn,.icon-btn,.secondary){background:#fff;color:#202832;border-color:#bcc8d4}
+:root[data-theme="light"] :is(.modal h3,.playlist-heading,.word-highlight){color:#a84b0b}
+:root[data-theme="light"] :is(.progress,.beat-rail span:not(.beat-active)){background:#b4bec9}
+:root[data-theme="light"] .err{color:#9b2424}
 </style></head><body><img class="remote-logo" src="/logo.png" width="56" height="56" alt="GNSynth"><main><div id="song" class="song">Waiting for a song…</div><div id="beatRail" class="beat-rail"></div><div id="current" class="current">Waiting for lyrics</div><div id="upcoming" class="next"></div><div class="progress"><div id="bar" class="bar"></div></div><div id="status" class="status">Connecting…</div>
-<button id="openLogin" class="login-trigger">(CONTROL)</button><div class="toolbar" id="toolbar"><button id="play" class="icon-btn" title="Play" aria-label="Play">▶</button><button id="stop" class="icon-btn" title="Stop" aria-label="Stop">■</button><button id="openPlaylist" class="icon-btn" title="Playlist" aria-label="Playlist">☷</button><button id="openLibrary" class="icon-btn" title="Song library" aria-label="Song library">♫</button><button id="refresh" class="icon-btn" title="Refresh playlist" aria-label="Refresh playlist">↻</button><button id="openSettings" class="icon-btn" title="Playback settings" aria-label="Playback settings">⚙</button></div>
+<button id="themeToggle" class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">&#9728;</button><button id="openLogin" class="login-trigger">(CONTROL)</button><div class="toolbar" id="toolbar"><button id="play" class="icon-btn" title="Play" aria-label="Play">▶</button><button id="stop" class="icon-btn" title="Stop" aria-label="Stop">■</button><button id="openPlaylist" class="icon-btn" title="Playlist" aria-label="Playlist">☷</button><button id="openLibrary" class="icon-btn" title="Song library" aria-label="Song library">♫</button><button id="refresh" class="icon-btn" title="Refresh playlist" aria-label="Refresh playlist">↻</button><button id="openSettings" class="icon-btn" title="Playback settings" aria-label="Playback settings">⚙</button></div>
 <div class="modal-backdrop" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle"><section class="modal login-modal"><div class="modal-head"><h3 id="loginTitle">REMOTE CONTROL LOGIN</h3><button id="closeLogin" class="close-btn" type="button" aria-label="Close">×</button></div><div class="row"><input id="password" class="field" type="password" placeholder="Enter web control password" autocomplete="current-password"><div class="modal-actions"><button id="loginBtn">UNLOCK</button></div></div><div id="loginError" class="err"></div></section></div>
 <div class="modal-backdrop" id="playlistModal" role="dialog" aria-modal="true" aria-labelledby="playlistTitle"><section class="modal"><div class="modal-head"><h3 id="playlistTitle">PLAYLIST</h3><button class="close-btn" data-close="playlistModal" aria-label="Close">×</button></div><div id="playlist"><div class="empty">Loading playlists…</div></div><div id="playlistError" class="err"></div></section></div>
 <div class="modal-backdrop" id="libraryModal" role="dialog" aria-modal="true" aria-labelledby="libraryTitle"><section class="modal"><div class="modal-head"><h3 id="libraryTitle">SONG LIBRARY</h3><button class="close-btn" data-close="libraryModal" aria-label="Close">×</button></div><input id="librarySearch" class="field" type="search" placeholder="Search song number or title" autocomplete="off"><div id="libraryResults"><div class="empty">Loading song library…</div></div><div id="libraryError" class="err"></div></section></div>
@@ -2917,6 +3077,16 @@ const LIVE_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="
 <div class="control"><label><span>OUTPUT GAIN</span><b id="gainVal">0.0 dB</b></label><input id="gain" type="range" min="-12" max="12" step="0.5" value="0"></div><div id="controlError" class="err"></div></section></div></main>
 <script>
 let token='';let lineCache='';let wordNodes=[];let beatCount=0;let lyricOrder='';const $=id=>document.getElementById(id);const modals=['loginModal','playlistModal','libraryModal','settingsModal'];function showModal(id){$(id).classList.add('open');}function hideModal(id){$(id).classList.remove('open');}function closeModals(){modals.forEach(hideModal);}async function control(action,value){if(!token)return false;try{const payload=(action==='load'||action==='queue'||action==='play_song')?{action,path:value}:typeof value==='undefined'?{action}:{action,value};const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify(payload)});if(!r.ok){const message=await r.text();const error=message||'Control request failed.';$('controlError').textContent=error;$('playlistError').textContent=error;$('libraryError').textContent=error;if(r.status===401)logout();return false;}return true;}catch(e){const message=String(e.message||e);$('controlError').textContent=message;$('playlistError').textContent=message;$('libraryError').textContent=message;return false;}}
+function setTheme(light) {
+  document.documentElement.dataset.theme = light ? 'light' : 'dark';
+  const button = $('themeToggle');
+  button.textContent = String.fromCodePoint(light ? 0x263e : 0x2600);
+  button.title = light ? 'Switch to dark theme' : 'Switch to light theme';
+  button.setAttribute('aria-label', button.title);
+  try { localStorage.setItem('gnsynth-remote-theme', light ? 'light' : 'dark'); } catch {}
+}
+try { setTheme(localStorage.getItem('gnsynth-remote-theme') === 'light'); } catch { setTheme(false); }
+$('themeToggle').onclick = () => setTheme(document.documentElement.dataset.theme !== 'light');
 function openLogin(){$('loginModal').classList.add('open');$('password').focus();}function logout(){$('toolbar').style.display='none';$('openLogin').style.display='block';token='';closeModals();}
 $('openLogin').onclick=openLogin;$('closeLogin').onclick=()=>hideModal('loginModal');document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>hideModal(b.dataset.close));modals.forEach(id=>$(id).onclick=e=>{if(e.target===$(id))hideModal(id);});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModals();});
 $('loginBtn').onclick=async()=>{try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('password').value})});const d=await r.json();if(!r.ok)throw Error(d.error||'Login failed');token=d.token;hideModal('loginModal');$('openLogin').style.display='none';$('toolbar').style.display='flex';$('loginError').textContent='';$('password').value='';loadPlaylists();}catch(e){$('loginError').textContent=String(e.message||e);}};
@@ -2973,87 +3143,118 @@ async function loadPlaylists() {
   }
 }
 let librarySongs = [];
-let librarySearchTimer = null;
+let recentLibrarySongs = [];
+let libraryQuery = '';
+let librarySearchTimer;
 function renderLibrary() {
   const root = $('libraryResults');
   root.replaceChildren();
-  const query = $('librarySearch').value.trim().toLowerCase();
-  const matches = librarySongs.filter(song => (String(song.number || '') + ' ' + song.title).toLowerCase().includes(query)).slice(0, 300);
+  const query = libraryQuery.toLowerCase();
+  const matches = query ? librarySongs.filter(song =>
+    (String(song.number || '') + ' ' + song.title).toLowerCase().includes(query)
+  ).slice(0, 300) : recentLibrarySongs;
   if (!matches.length) {
-    root.innerHTML = '<div class="empty">No matching songs. Scan your MIDI folder in the app.</div>';
+    const message = document.createElement('div');
+    message.className = 'empty';
+    message.textContent = query ? 'No matching songs.' : 'No recently played songs.';
+    root.append(message);
     return;
   }
+  if (!query) {
+    const heading = document.createElement('div');
+    heading.className = 'empty';
+    heading.textContent = 'Recently played';
+    root.append(heading);
+  }
   for (const song of matches) {
-    const label = (song.number ? song.number + ' ? ' : '') + song.title;
+    const label = (song.number ? song.number + ' - ' : '') + song.title;
     root.append(songRow(song, 'libraryModal', label));
   }
 }
-async function loadLibrary(){if(!token)return;try{const r=await fetch('/api/library',{headers:{'Authorization':'Bearer '+token}});if(!r.ok)throw Error('Could not load song library');librarySongs=await r.json();renderLibrary();}catch(e){$('libraryError').textContent=String(e.message||e);}}
-$('librarySearch').addEventListener('input',()=>{clearTimeout(librarySearchTimer);$('libraryResults').innerHTML='<div class="empty">Searching…</div>';librarySearchTimer=setTimeout(renderLibrary,1000);});$('openLibrary').onclick=()=>{showModal('libraryModal');$('librarySearch').value='';loadLibrary();};
+async function loadLibrary() {
+  const session = token;
+  if (!session) return;
+  $('libraryError').textContent = '';
+  try {
+    const headers = {'Authorization': 'Bearer ' + session};
+    const [library, recent] = await Promise.all([
+      fetch('/api/library', {headers}),
+      fetch('/api/recent-songs', {headers})
+    ]);
+    if (!library.ok || !recent.ok) throw Error('Could not load song library');
+    const [songs, recentSongs] = await Promise.all([library.json(), recent.json()]);
+    if (session !== token) return;
+    librarySongs = songs;
+    recentLibrarySongs = recentSongs;
+    if ($('librarySearch').value.trim() === libraryQuery) renderLibrary();
+  } catch (error) {
+    if (session === token) $('libraryError').textContent = String(error.message || error);
+  }
+}
+$('librarySearch').addEventListener('input', () => {
+  clearTimeout(librarySearchTimer);
+  const query = $('librarySearch').value.trim();
+  if (!query) {
+    libraryQuery = '';
+    renderLibrary();
+    return;
+  }
+  $('libraryResults').innerHTML = '<div class="empty">Searching...</div>';
+  librarySearchTimer = setTimeout(() => {
+    libraryQuery = query;
+    renderLibrary();
+  }, 500);
+});
+$('openLibrary').onclick = () => {
+  clearTimeout(librarySearchTimer);
+  $('librarySearch').value = libraryQuery = '';
+  $('libraryResults').innerHTML = '<div class="empty">Loading recently played songs...</div>';
+  showModal('libraryModal');
+  loadLibrary();
+};
 $('openPlaylist').onclick=()=>{showModal('playlistModal');loadPlaylists();};$('refresh').onclick=loadPlaylists;$('openSettings').onclick=async()=>{await refresh();showModal('settingsModal');};$('play').onclick=()=>control('play');$('stop').onclick=()=>control('stop');
 const sliderDefs = [['tempo','tempoVal',' BPM','tempo',1], ['transpose','transposeVal','','transpose',0], ['volume','volumeVal','%','volume',0], ['gain','gainVal',' dB','gain',1]];
 const dragging = new Set();
+const pendingSliders = new Map();
 function showSliderValue(id, label, suffix, decimals) {
   $(label).textContent = Number($(id).value).toFixed(decimals) + suffix;
 }
-function bindSliderDrag(id, showValue, commit) {
+function bindSlider(id, showValue, commit) {
   const slider = $(id);
-  const radius = 8;
-  let drag = null;
-  slider.style.touchAction = 'pan-y';
-  slider.onpointerdown = event => {
-    event.preventDefault();
-    if (!event.isPrimary || event.button !== 0 || drag) return;
-    const bounds = slider.getBoundingClientRect();
-    const min = Number(slider.min);
-    const range = Number(slider.max) - min;
-    const travel = Math.max(1, bounds.width - 2 * radius);
-    const value = slider.valueAsNumber;
-    const marker = bounds.left + radius + ((value - min) / range) * travel;
-    if (Math.abs(event.clientX - marker) > radius) return;
-    drag = {id: event.pointerId, x: event.clientX, y: event.clientY, value, travel, moved: false};
-    dragging.add(id);
-    slider.setPointerCapture(event.pointerId);
+  let queued = Promise.resolve();
+  slider.style.touchAction = 'none';
+  slider.onpointerdown = () => dragging.add(id);
+  slider.onpointerup = slider.onpointercancel = slider.onlostpointercapture = () => dragging.delete(id);
+  slider.oninput = showValue;
+  slider.onchange = () => {
+    const request = {value: slider.valueAsNumber, expires: Infinity};
+    pendingSliders.set(id, request);
+    queued = queued.then(async () => {
+      if (pendingSliders.get(id) !== request) return;
+      if (await commit(request.value)) request.expires = performance.now() + 1500;
+      else if (pendingSliders.get(id) === request) pendingSliders.delete(id);
+    });
   };
-  slider.onpointermove = event => {
-    if (!drag || drag.id !== event.pointerId) return;
-    const delta = event.clientX - drag.x;
-    if (!drag.moved && (Math.abs(delta) < 8 || Math.abs(delta) <= Math.abs(event.clientY - drag.y))) return;
-    drag.moved = true;
-    const min = Number(slider.min);
-    const max = Number(slider.max);
-    slider.valueAsNumber = Math.min(max, Math.max(min, drag.value + (delta / drag.travel) * (max - min)));
-    showValue();
-  };
-  function finish(event) {
-    if (!drag || drag.id !== event.pointerId) return;
-    const initial = drag.value;
-    const changed = drag.moved && slider.valueAsNumber !== initial;
-    drag = null;
-    dragging.delete(id);
-    if (event.type === 'pointerup' && changed) commit(slider.valueAsNumber);
-    else {
-      slider.valueAsNumber = initial;
-      showValue();
-    }
-  }
-  slider.onpointerup = finish;
-  slider.onpointercancel = finish;
-  slider.onlostpointercapture = finish;
-  slider.onkeydown = event => {
-    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) event.preventDefault();
-  };
+}
+function canRefreshSlider(id, actual, tolerance) {
+  if (dragging.has(id)) return false;
+  const request = pendingSliders.get(id);
+  if (!request) return true;
+  if (request.expires === Infinity) return false;
+  if (Math.abs(actual - request.value) > tolerance && performance.now() < request.expires) return false;
+  pendingSliders.delete(id);
+  return true;
 }
 for (const [id, label, suffix, action, decimals] of sliderDefs) {
-  bindSliderDrag(id, () => showSliderValue(id, label, suffix, decimals), value => control(action, value));
+  bindSlider(id, () => showSliderValue(id, label, suffix, decimals), value => control(action, value));
 }
 function fmt(v){v=Math.max(0,Math.floor(v||0));return Math.floor(v/60)+':'+String(v%60).padStart(2,'0');}
-bindSliderDrag('seek', () => {
+bindSlider('seek', () => {
   $('seekVal').textContent = fmt($('seek').valueAsNumber) + ' / ' + fmt(Number($('seek').max));
 }, value => control('seek', value));
 function renderLine(line,index){if(line!==lineCache){$('current').replaceChildren();wordNodes=[];line.split(/(\s+)/).forEach(t=>{if(!t.trim()){$('current').append(document.createTextNode(t));return;}const n=document.createElement('span');n.textContent=t;$('current').append(n);wordNodes.push(n);});lineCache=line;}wordNodes.forEach((n,i)=>n.classList.toggle('word-highlight',index!=null&&i===index));}
 function beat(s){const rail=$('beatRail'),count=Math.max(1,Math.min(12,s.beatsPerBar||4));if(count!==beatCount){rail.replaceChildren();beatCount=count;for(let i=0;i<count;i++)rail.append(document.createElement('span'));}const active=s.playing?((Math.max(1,s.currentBeat||1)-1)%count):-1;[...rail.children].forEach((n,i)=>n.classList.toggle('beat-active',i===active));}
-async function refresh(){try{const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();$('song').textContent=s.songTitle||'No song loaded';beat(s);$('upcoming').textContent=(s.nextLine||'').toUpperCase();renderLine((s.currentLine||'Get ready…').toUpperCase(),s.currentWordIndex);const order=(Math.max(1,s.currentLineNumber||1)%2===1)?'current-first':'upcoming-first';if(order!==lyricOrder){const anchor=document.querySelector('.progress');if(order==='current-first'){anchor.before($('current'));anchor.before($('upcoming'));}else{anchor.before($('upcoming'));anchor.before($('current'));}lyricOrder=order;}$('status').textContent=s.playing?'● PLAYING':'○ STOPPED';$('bar').style.width=(s.totalTicks?Math.min(100,s.currentTick/s.totalTicks*100):0)+'%';const duration=Number(s.totalSeconds||0),position=Number(s.currentSeconds||0);if(!dragging.has('seek')){$('seek').max=String(Math.max(1,duration));$('seek').value=String(Math.min(position,duration||1));$('seekVal').textContent=fmt(position)+' / '+fmt(duration);}if(s.controls){const c=s.controls;const values={tempo:Number(c.tempo),transpose:Number(c.transpose),volume:Number(c.volume),gain:Number(c.gain)};sliderDefs.forEach(([id,label,suffix,action,decimals])=>{if(!dragging.has(id)){if(Number.isFinite(values[id]))$(id).value=String(values[id]);showSliderValue(id,label,suffix,decimals);}});}}catch(e){$('status').textContent='Connection lost · retrying…';}}refresh();setInterval(refresh,150);
+async function refresh(){try{const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();if(s.fontFamily)document.documentElement.style.setProperty('--app-font',s.fontFamily);$('song').textContent=s.songTitle||'No song loaded';beat(s);$('upcoming').textContent=(s.nextLine||'').toUpperCase();renderLine((s.currentLine||'Get ready…').toUpperCase(),s.currentWordIndex);const order=(Math.max(1,s.currentLineNumber||1)%2===1)?'current-first':'upcoming-first';if(order!==lyricOrder){const anchor=document.querySelector('.progress');if(order==='current-first'){anchor.before($('current'));anchor.before($('upcoming'));}else{anchor.before($('upcoming'));anchor.before($('current'));}lyricOrder=order;}$('status').textContent=s.playing?'● PLAYING':'○ STOPPED';$('bar').style.width=(s.totalTicks?Math.min(100,s.currentTick/s.totalTicks*100):0)+'%';const duration=Number(s.totalSeconds||0),position=Number(s.currentSeconds||0);if(canRefreshSlider('seek',position,0.25)){$('seek').max=String(Math.max(1,duration));$('seek').value=String(Math.min(position,duration||1));$('seekVal').textContent=fmt(position)+' / '+fmt(duration);}if(s.controls){const c=s.controls;const values={tempo:Number(c.tempo),transpose:Number(c.transpose),volume:Number(c.volume),gain:Number(c.gain)};sliderDefs.forEach(([id,label,suffix,action,decimals])=>{if(canRefreshSlider(id,values[id],0.01)){if(Number.isFinite(values[id]))$(id).value=String(values[id]);showSliderValue(id,label,suffix,decimals);}});}}catch(e){$('status').textContent='Connection lost · retrying…';}finally{setTimeout(refresh,150);}}refresh();
 </script></body></html>"##;
 
 fn derive_web_password(password: &str, salt: &[u8; 16]) -> String {
@@ -3098,17 +3299,38 @@ fn generate_lan_qr(url: String, midi_bridge_download: Option<bool>) -> Result<St
     Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).build())
 }
 
+const DEFAULT_WEB_FONT: &str = "Inter, \"Segoe UI\", sans-serif";
+
+#[tauri::command]
+fn set_lan_font(font: String, state: State<'_, AppState>) -> Result<(), String> {
+    let families: HashMap<String, String> =
+        serde_json::from_str(include_str!("../../src/appFonts.json")).map_err(|error| error.to_string())?;
+    let family = families.get(&font).ok_or("Unknown app font")?;
+    *state.lan_font_family.write().map_err(|_| "LAN font lock poisoned".to_string())? = family.clone();
+    Ok(())
+}
+
 #[tauri::command]
 fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Result<String,String>{
  if !(1024..=65535).contains(&port){return Err("Choose a port between 1024 and 65535.".into());}
  let mut current=state.lan_server_port.lock().map_err(|_|"LAN server state lock poisoned".to_string())?;
  if let Some(existing)=*current{return Ok(format!("LAN server already running: http://{}:{}/",local_ipv4(),existing));}
  let server=Server::http(("0.0.0.0",port)).map_err(|e|format!("Could not start LAN server: {}",e))?;
- let live=Arc::clone(&state.live);let db=Arc::clone(&state.db);let sessions=Arc::clone(&state.web_sessions);let master_volume=Arc::clone(&state.master_volume);let output_gain_db=Arc::clone(&state.output_gain_db);let tempo_override=Arc::clone(&state.tempo_override);let current_transpose=Arc::clone(&state.current_transpose);
+ let live=Arc::clone(&state.live);let db=Arc::clone(&state.db);let sessions=Arc::clone(&state.web_sessions);let master_volume=Arc::clone(&state.master_volume);let output_gain_db=Arc::clone(&state.output_gain_db);let tempo_override=Arc::clone(&state.tempo_override);let current_transpose=Arc::clone(&state.current_transpose);let font_family=Arc::clone(&state.lan_font_family);
  thread::Builder::new().name("pixel-synth-lan-web".into()).spawn(move||{for mut request in server.incoming_requests(){
   let method=request.method().as_str().to_string();let url=request.url().to_string();
   let mut response=match(method.as_str(),url.as_str()){
    ("GET","/")|("GET","/index.html")=>Response::from_string(LIVE_PAGE).with_header(Header::from_bytes(&b"Content-Type"[..],&b"text/html; charset=utf-8"[..]).unwrap()).with_header(Header::from_bytes(&b"Cache-Control"[..],&b"no-store"[..]).unwrap()),
+   ("GET","/fonts/gnsynth.css")=>Response::from_string(include_str!("../../public/fonts/gnsynth.css")).with_header(Header::from_bytes("Content-Type", "text/css; charset=utf-8").unwrap()),
+   ("GET", path @ ("/fonts/roboto-condensed.ttf" | "/fonts/nunito.ttf" | "/fonts/lora.ttf" | "/fonts/ibmplexmono.ttf"))=>{
+       let font: &[u8] = match path {
+           "/fonts/nunito.ttf" => include_bytes!("../../public/fonts/nunito.ttf"),
+           "/fonts/lora.ttf" => include_bytes!("../../public/fonts/lora.ttf"),
+           "/fonts/ibmplexmono.ttf" => include_bytes!("../../public/fonts/ibmplexmono.ttf"),
+           _ => include_bytes!("../../public/fonts/roboto-condensed.ttf"),
+       };
+       Response::from_data(font.to_vec()).with_header(Header::from_bytes("Content-Type", "font/ttf").unwrap())
+   },
    ("GET","/logo.png")=>Response::from_data(include_bytes!("../icons/128x128.png").to_vec()).with_header(Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..]).unwrap()),
    ("GET" | "HEAD", MIDI_BRIDGE_APK_PATH) => {
        Response::from_data(include_bytes!("../resources/gn-midi-bridge.apk").to_vec())
@@ -3122,13 +3344,27 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
            .with_header(Header::from_bytes("Content-Disposition", "attachment; filename=\"GN Midi Bridge.exe\"").unwrap())
            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
    },
-   ("GET","/api/state")=>{let snapshot=live.read().ok().map(|v|v.clone()).unwrap_or_default();let tempo=tempo_override.lock().ok().and_then(|v|*v).unwrap_or(if snapshot.detected_tempo>0.0{snapshot.detected_tempo}else{120.0});let volume=master_volume.lock().map(|v|*v).unwrap_or(200);let gain=output_gain_db.lock().map(|v|*v).unwrap_or(0.0);let transpose=current_transpose.lock().map(|v|*v).unwrap_or(0);let body=serde_json::to_string(&json!({"songTitle":snapshot.song_title,"lyricsAvailable":snapshot.lyrics_available,"playing":snapshot.playing,"currentTick":snapshot.current_tick,"totalTicks":snapshot.total_ticks,"currentSeconds":snapshot.current_seconds,"totalSeconds":snapshot.total_seconds,"currentLine":snapshot.current_line,"nextLine":snapshot.next_line,"currentWord":snapshot.current_word,"currentLineNumber":snapshot.current_line_number,"totalLines":snapshot.total_lines,"detectedTempo":snapshot.detected_tempo,"currentBeat":snapshot.current_beat,"beatsPerBar":snapshot.beats_per_bar,"beatElapsedSeconds":snapshot.beat_elapsed_seconds,"beatDurationSeconds":snapshot.beat_duration_seconds,"currentWordIndex":snapshot.current_word_index,"nextHighlightSeconds":snapshot.next_highlight_seconds,"nextHighlightKind":snapshot.next_highlight_kind,"channelInstruments":snapshot.channel_instruments,"controls":{"tempo":tempo,"transpose":transpose,"volume":volume,"gain":gain}})).unwrap_or_else(|_|"{}".into());Response::from_string(body).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())},
+   ("GET","/api/state")=>{let snapshot=live.read().ok().map(|v|v.clone()).unwrap_or_default();let tempo=tempo_override.lock().ok().and_then(|v|*v).unwrap_or(if snapshot.detected_tempo>0.0{snapshot.detected_tempo}else{120.0});let volume=master_volume.lock().map(|v|*v).unwrap_or(200);let gain=output_gain_db.lock().map(|v|*v).unwrap_or(0.0);let transpose=current_transpose.lock().map(|v|*v).unwrap_or(0);let body=serde_json::to_string(&json!({"fontFamily":font_family.read().map(|value|value.clone()).unwrap_or_else(|_|DEFAULT_WEB_FONT.into()),"songTitle":snapshot.song_title,"lyricsAvailable":snapshot.lyrics_available,"playing":snapshot.playing,"currentTick":snapshot.current_tick,"totalTicks":snapshot.total_ticks,"currentSeconds":snapshot.current_seconds,"totalSeconds":snapshot.total_seconds,"currentLine":snapshot.current_line,"nextLine":snapshot.next_line,"currentWord":snapshot.current_word,"currentLineNumber":snapshot.current_line_number,"totalLines":snapshot.total_lines,"detectedTempo":snapshot.detected_tempo,"currentBeat":snapshot.current_beat,"beatsPerBar":snapshot.beats_per_bar,"beatElapsedSeconds":snapshot.beat_elapsed_seconds,"beatDurationSeconds":snapshot.beat_duration_seconds,"currentWordIndex":snapshot.current_word_index,"nextHighlightSeconds":snapshot.next_highlight_seconds,"nextHighlightKind":snapshot.next_highlight_kind,"channelInstruments":snapshot.channel_instruments,"controls":{"tempo":tempo,"transpose":transpose,"volume":volume,"gain":gain}})).unwrap_or_else(|_|"{}".into());Response::from_string(body).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())},
    ("POST","/api/login")=>{let mut body=String::new();let _=request.as_reader().read_to_string(&mut body);let v:serde_json::Value=serde_json::from_str(&body).unwrap_or_default();let pw=v.get("password").and_then(|x|x.as_str()).unwrap_or("");
     let creds=db.lock().ok().and_then(|c|{let salt:String=c.query_row("SELECT value FROM app_text_settings WHERE key='web_password_salt'",[],|r|r.get(0)).ok()?;let hash:String=c.query_row("SELECT value FROM app_text_settings WHERE key='web_password_hash'",[],|r|r.get(0)).ok()?;Some((salt,hash))});
     let valid=creds.and_then(|(salt,hash)|decode_hex_16(&salt).map(|s|derive_web_password(pw,&s)==hash)).unwrap_or(false);
     if valid{match create_web_session(&sessions){Ok(token)=>Response::from_string(json!({"ok":true,"token":token}).to_string()),Err(_)=>Response::from_string("{}").with_status_code(500)}}else{Response::from_string("{\"ok\":false,\"error\":\"Incorrect password\"}").with_status_code(401)}},
    ("GET","/api/library")=>{let token=request.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str().trim_start_matches("Bearer ").to_string()).unwrap_or_default();
     if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{let data=db.lock().ok().and_then(|c|{let mut q=c.prepare("SELECT title,path,number FROM indexed_songs ORDER BY CASE WHEN number IS NULL THEN 1 ELSE 0 END, number, title COLLATE NOCASE").ok()?;let rows=q.query_map([],|r|Ok(json!({"title":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?,"number":r.get::<_,Option<String>>(2)?}))).ok()?;rows.collect::<Result<Vec<_>,_>>().ok()}).unwrap_or_default();Response::from_string(serde_json::to_string(&data).unwrap_or_else(|_|"[]".into())).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())}},
+   ("GET","/api/recent-songs") => {
+       let token = request.headers().iter().find(|header| header.field.equiv("Authorization"))
+           .map(|header| header.value.as_str().trim_start_matches("Bearer ")).unwrap_or_default();
+       if !web_session_valid(&sessions, token) {
+           Response::from_string("Unauthorized").with_status_code(401)
+       } else {
+           match db.lock().ok().and_then(|db| recent_songs(&db).ok()) {
+               Some(songs) => Response::from_string(json!(songs).to_string())
+                   .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
+                   .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+               None => Response::from_string("Could not load recently played songs").with_status_code(500),
+           }
+       }
+   },
    ("GET","/api/playlists")=>{let token=request.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str().trim_start_matches("Bearer ").to_string()).unwrap_or_default();
     if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{let data=db.lock().ok().and_then(|c|{let mut q=c.prepare("SELECT id,name FROM playlists ORDER BY name").ok()?;let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).ok()?;let mut out=Vec::new();for row in rows{let(id,name)=row.ok()?;let mut sq=c.prepare("SELECT COALESCE(i.title,ps.song_path),ps.song_path FROM playlist_songs ps LEFT JOIN indexed_songs i ON i.path=ps.song_path WHERE ps.playlist_id=?1 ORDER BY ps.id").ok()?;let songs=sq.query_map(params![id],|r|Ok(json!({"title":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?}))).ok()?.collect::<Result<Vec<_>,_>>().ok()?;out.push(json!({"id":id,"name":name,"songs":songs}));}Some(out)}).unwrap_or_default();Response::from_string(serde_json::to_string(&data).unwrap_or_else(|_|"[]".into())).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())}},
    ("POST","/api/control")=>{
@@ -3836,6 +4072,7 @@ pub fn run() {
                 engine,
                 db,
                 web_sessions: Arc::new(Mutex::new(HashMap::new())),
+                lan_font_family: Arc::new(RwLock::new(DEFAULT_WEB_FONT.into())),
                 lyrics,
                 live,
                 playing,
@@ -3861,9 +4098,9 @@ pub fn run() {
             get_virtual_midi_enabled, set_virtual_midi_enabled, send_virtual_midi_test, send_wifi_midi_test, get_midi_output_timing, set_midi_output_timing_trim, get_midi_output_level, set_midi_output_level,
             engine_initialize, reset_audio_engine, analyze_midi_chords, set_audio_output_devices, get_master_volume, set_master_volume, get_output_gain_db, set_output_gain_db, get_output_delays, set_output_delays, play_output_sync_test, get_peak_meters, get_mixer_indicators,
             set_monitor_mode_enabled, set_output_bus_volumes, set_monitor_metronome, schedule_monitor_metronome, cancel_monitor_metronome,
-            load_soundfont, load_midi, detect_midi_key, play_midi, stop_midi, panic_midi, list_played_songs,
+            load_soundfont, load_midi, detect_midi_key, play_midi, stop_midi, panic_midi, list_played_songs, list_recent_songs,
             engine_status, get_mixer_profile, save_mixer_profile, apply_mixer, export_all_song_states_file, import_all_song_states_file, export_playlists_file, import_playlists_file,
-            get_live_lyrics, get_midi_durations, start_lan_server, generate_lan_qr, change_web_password, list_soundfonts, list_common_soundfont_programs, set_midi_tempo, set_channel_instrument_override,
+            get_live_lyrics, get_midi_durations, start_lan_server, set_lan_font, generate_lan_qr, change_web_password, list_soundfonts, list_common_soundfont_programs, set_midi_tempo, set_channel_instrument_override,
             list_profiles, create_profile, rename_profile, delete_profile, switch_profile, export_profile_file, import_profile_file,
             seek_midi, set_midi_transpose, scan_midi_library, scan_shared_midi_library, scan_midi_zip, is_backend_ready, index_starter_library, get_indexed_library,
             get_song_soundfont_profile, save_song_soundfont_profile, apply_song_soundfont_profile, get_percussion_soundfont, set_percussion_soundfont,

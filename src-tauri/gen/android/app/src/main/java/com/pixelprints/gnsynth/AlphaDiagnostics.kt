@@ -30,16 +30,14 @@ internal class AlphaDiagnostics(private val context: Context) {
 
   fun isEnabled(): Boolean = isAvailable() && preferences.getBoolean("enabled", true)
 
-  fun isNoticePending(): Boolean = isEnabled() && preferences.getInt("notice_schema", 0) < REPORT_SCHEMA
-
   fun setEnabled(enabled: Boolean): Boolean {
     if (!isAvailable()) return false
-    preferences.edit().putBoolean("enabled", enabled).putInt("notice_schema", REPORT_SCHEMA).apply()
+    preferences.edit().putBoolean("enabled", enabled).apply()
     return isEnabled()
   }
 
   fun report(rawReport: String) {
-    if (!isEnabled() || isNoticePending() || rawReport.length > 1024) return
+    if (!isEnabled() || rawReport.length > 1024) return
     executor.execute {
       if (!isEnabled() || preferences.getString("sent_version", null) == version) return@execute
       try {
@@ -50,6 +48,36 @@ internal class AlphaDiagnostics(private val context: Context) {
         }
       } catch (_: Exception) {
         // Try the same report on the next launch. Diagnostics never affect startup.
+      }
+    }
+  }
+
+  fun reportUserName(rawName: String) {
+    val name = rawName.trim()
+    if (name.isEmpty() || name.length > 60 || !isEnabled()) return
+    executor.execute {
+      if (!isEnabled() || preferences.getString("reported_user_name", null) == name) return@execute
+      try {
+        val installationId = preferences.getString("user_name_installation_id", null) ?: UUID.randomUUID().toString()
+        val pendingId = if (preferences.getString("pending_user_name", null) == name)
+          preferences.getString("pending_user_name_id", null) else null
+        val eventId = pendingId ?: UUID.randomUUID().toString()
+        if (!preferences.edit().putString("user_name_installation_id", installationId)
+            .putString("pending_user_name", name).putString("pending_user_name_id", eventId).commit()) return@execute
+        val event = JSONObject()
+          .put("event", "app_user_name_saved")
+          .put("distinct_id", installationId)
+          .put("uuid", eventId)
+          .put("properties", JSONObject().put("user_name", name)
+            .put("app_version", BuildConfig.VERSION_NAME)
+            .put("\$process_person_profile", false)
+            .put("\$geoip_disable", true))
+        if (isEnabled() && send(event.toString())) {
+          preferences.edit().putString("reported_user_name", name)
+            .remove("pending_user_name").remove("pending_user_name_id").apply()
+        }
+      } catch (_: Exception) {
+        // The frontend retries the saved name on the next launch.
       }
     }
   }
