@@ -1,6 +1,8 @@
 
 mod fluidsynth;
+mod channel_eq;
 mod midi_timing;
+mod song_suggestions;
 mod wifi_midi;
 #[cfg(target_os = "android")]
 mod android_midi;
@@ -129,7 +131,7 @@ fn recent_songs(db: &Connection) -> rusqlite::Result<Vec<SongEntry>> {
 }
 
 #[tauri::command]
-fn list_recent_songs(state: State<'_, AppState>) -> Result<Vec<SongEntry>, String> {
+async fn list_recent_songs(state: State<'_, AppState>) -> Result<Vec<SongEntry>, String> {
     let db = state.db.lock().map_err(|error| error.to_string())?;
     recent_songs(&db).map_err(|error| error.to_string())
 }
@@ -534,26 +536,84 @@ struct MixerChannel {
     channel: u8,
     volume: u8,
     pan: u8,
+    #[serde(default = "legacy_mixer_override")]
+    volume_override: bool,
+    #[serde(default = "legacy_mixer_override")]
+    pan_override: bool,
     #[serde(default)]
     reverb_depth: u8,
     #[serde(default)]
     monitor_send: u8,
     #[serde(default)]
     external_midi_output: Option<String>,
+    #[serde(default)]
+    eq: [i8; 3],
     muted: bool,
     solo: bool,
 }
 
+fn legacy_mixer_override() -> bool { true }
+
 fn default_channels(voice_melody_channel: Option<u8>) -> Vec<MixerChannel> {
     let muted_channel = voice_melody_channel.unwrap_or(0);
     (0..16).map(|channel| MixerChannel {
-        channel, volume: 100, pan: 64, reverb_depth: 0, monitor_send: if channel == 1 || channel == 9 { 100 } else { 0 }, external_midi_output: None, muted: channel == muted_channel, solo: false,
+        channel, volume: 100, pan: 64, volume_override: false, pan_override: false, reverb_depth: 0, monitor_send: if channel == 1 || channel == 9 { 100 } else { 0 }, external_midi_output: None, eq: [0; 3], muted: channel == muted_channel, solo: false,
     }).collect()
 }
 
-fn opening_midi_reverb(smf: &Smf<'_>) -> [u8; 16] {
+#[test]
+fn channel_eq_defaults_to_flat_in_older_mixer_profiles() {
+    let mut channel = serde_json::to_value(&default_channels(None)[0]).unwrap();
+    channel.as_object_mut().unwrap().remove("eq");
+    let mut restored: MixerChannel = serde_json::from_value(channel).unwrap();
+    assert_eq!(restored.eq, [0; 3]);
+    restored.eq = [6, -3, 9];
+    let saved = serde_json::to_string(&restored).unwrap();
+    assert_eq!(serde_json::from_str::<MixerChannel>(&saved).unwrap().eq, [6, -3, 9]);
+}
+
+#[derive(Clone, Copy, Default)]
+struct OpeningMidiMix {
+    volume: Option<u8>,
+    pan: Option<u8>,
+    reverb_depth: u8,
+}
+
+#[derive(Clone, Default)]
+struct MidiMixAutomation {
+    opening: [OpeningMidiMix; 16],
+    volume: [Vec<(u64, u8)>; 16],
+    pan: [Vec<(u64, u8)>; 16],
+}
+
+impl MidiMixAutomation {
+    fn midi_values(&self, index: usize, tick: u64) -> [u8; 2] {
+        let opening = self.opening[index];
+        let current = |events: &[(u64, u8)], initial| {
+            events[..events.partition_point(|&(event_tick, _)| event_tick <= tick)]
+                .last().map_or(initial, |&(_, value)| value)
+        };
+        [
+            current(&self.volume[index], opening.volume.unwrap_or(100)),
+            current(&self.pan[index], opening.pan.unwrap_or(64)),
+        ]
+    }
+
+    fn channel_values(&self, channel: &MixerChannel, tick: u64) -> [u8; 2] {
+        let index = channel.channel as usize;
+        if index >= 16 { return [channel.volume, channel.pan]; }
+        let [volume, pan] = self.midi_values(index, tick);
+        [
+            if channel.volume_override { channel.volume } else { volume },
+            if channel.pan_override { channel.pan } else { pan },
+        ]
+    }
+}
+
+fn read_midi_mix(smf: &Smf<'_>) -> MidiMixAutomation {
+    const CONTROLLERS: [u8; 3] = [7, 10, 91];
     let mut first_note: [Option<u64>; 16] = [None; 16];
-    let mut reverb_events = Vec::new();
+    let mut controls = Vec::new();
     for track in &smf.tracks {
         let mut tick = 0u64;
         for event in track {
@@ -564,8 +624,10 @@ fn opening_midi_reverb(smf: &Smf<'_>) -> [u8; 16] {
                     MidiMessage::NoteOn { vel, .. } if vel.as_int() > 0 => {
                         first_note[channel] = Some(first_note[channel].map_or(tick, |first| first.min(tick)));
                     }
-                    MidiMessage::Controller { controller, value } if controller.as_int() == 91 => {
-                        reverb_events.push((tick, channel, value.as_int()));
+                    MidiMessage::Controller { controller, value } => {
+                        if let Some(index) = CONTROLLERS.iter().position(|&cc| cc == controller.as_int()) {
+                            controls.push((tick, channel, index, value.as_int()));
+                        }
                     }
                     _ => {}
                 }
@@ -573,15 +635,82 @@ fn opening_midi_reverb(smf: &Smf<'_>) -> [u8; 16] {
         }
     }
 
-    let mut opening = [0; 16];
-    let mut last_tick = [0; 16];
-    for (tick, channel, value) in reverb_events {
-        if tick >= last_tick[channel] && tick <= first_note[channel].unwrap_or(0) {
-            last_tick[channel] = tick;
-            opening[channel] = ((u16::from(value) * 100 + 63) / 127) as u8;
+    let mut opening = [[None; 3]; 16];
+    let mut last_tick = [[0; 3]; 16];
+    let mut automation = MidiMixAutomation::default();
+    for (tick, channel, index, value) in controls {
+        match index {
+            0 => automation.volume[channel].push((tick, value)),
+            1 => automation.pan[channel].push((tick, value)),
+            _ => {}
+        }
+        if tick >= last_tick[channel][index] && tick <= first_note[channel].unwrap_or(0) {
+            last_tick[channel][index] = tick;
+            opening[channel][index] = Some(value);
         }
     }
-    opening
+    for events in automation.volume.iter_mut().chain(automation.pan.iter_mut()) {
+        events.sort_by_key(|&(tick, _)| tick);
+    }
+    automation.opening = opening.map(|[volume, pan, reverb]| OpeningMidiMix {
+        volume,
+        pan,
+        reverb_depth: ((u16::from(reverb.unwrap_or(0)) * 100 + 63) / 127) as u8,
+    });
+    automation
+}
+
+#[test]
+fn opening_midi_mix_uses_controller_setup_before_each_channels_first_note() {
+    use midly::{Format, Header, TrackEvent};
+
+    let midi = |delta: u32, channel: u8, message| TrackEvent {
+        delta: delta.into(),
+        kind: TrackEventKind::Midi { channel: channel.into(), message },
+    };
+    let cc = |controller: u8, value: u8| MidiMessage::Controller {
+        controller: controller.into(),
+        value: value.into(),
+    };
+    let note = MidiMessage::NoteOn { key: 60.into(), vel: 100.into() };
+    let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(480.into())));
+    smf.tracks.push(vec![
+        midi(0, 0, cc(7, 80)),
+        midi(10, 0, cc(91, 64)),
+        midi(10, 0, note),
+        midi(1, 0, cc(10, 127)),
+        midi(1, 0, cc(7, 120)),
+        midi(0, 1, note),
+    ]);
+    smf.tracks.push(vec![midi(5, 0, cc(7, 0)), midi(10, 0, cc(10, 32))]);
+
+    let automation = read_midi_mix(&smf);
+    let mix = automation.opening;
+    assert_eq!(mix[0].volume, Some(0));
+    assert_eq!(mix[0].pan, Some(32));
+    assert_eq!(mix[0].reverb_depth, 50);
+    assert_eq!((mix[1].volume, mix[1].pan), (None, None));
+    let mut channel = default_channels(None).remove(0);
+    assert_eq!(automation.channel_values(&channel, 20), [0, 32]);
+    assert_eq!(automation.channel_values(&channel, 22), [120, 127]);
+    channel.volume = 72;
+    channel.volume_override = true;
+    assert_eq!(automation.channel_values(&channel, 22), [72, 127]);
+    channel.volume_override = false;
+    channel.pan = 48;
+    channel.pan_override = true;
+    assert_eq!(automation.channel_values(&channel, 22), [120, 48]);
+    assert_eq!(automation.channel_values(&channel, 20), [0, 48]);
+    let saved = serde_json::to_string(&channel).unwrap();
+    let restored: MixerChannel = serde_json::from_str(&saved).unwrap();
+    assert_eq!(automation.channel_values(&restored, 22), [120, 48]);
+
+    let mut legacy = serde_json::to_value(&channel).unwrap();
+    let fields = legacy.as_object_mut().unwrap();
+    fields.remove("volumeOverride");
+    fields.remove("panOverride");
+    let legacy: MixerChannel = serde_json::from_value(legacy).unwrap();
+    assert_eq!(automation.channel_values(&legacy, 22), [72, 48]);
 }
 
 fn detect_percussion_channels(smf: &Smf<'_>) -> [bool; 16] {
@@ -937,7 +1066,7 @@ struct LyricTimeline {
     percussion_channels: [bool; 16],
     bass_channels: [bool; 16],
     voice_melody_channel: Option<u8>,
-    opening_reverb: [u8; 16],
+    midi_mix: Arc<MidiMixAutomation>,
 }
 
 #[derive(Clone)]
@@ -1858,7 +1987,7 @@ async fn load_midi(path: String, fade_ms: Option<u64>, reset_song: Option<bool>,
         timeline.bass_channels = detect_bass_channels(&smf);
         timeline.voice_melody_channel = detect_voice_melody_channel(&smf, &detected_percussion, &timeline.bass_channels);
         timeline.percussion_channels = detected_percussion;
-        timeline.opening_reverb = opening_midi_reverb(&smf);
+        timeline.midi_mix = Arc::new(read_midi_mix(&smf));
         timeline.song_path = path;
         // Loading a different song is an explicit playback replacement. Mark
         // the old timeline stopped before waiting for FluidSynth to stop/join
@@ -1919,16 +2048,20 @@ fn get_peak_meters(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
 }
 
 #[tauri::command]
-fn get_mixer_indicators(state: State<'_, AppState>) -> Result<([f32; 16], [bool; 16], [bool; 16], [f32; 16]), String> {
+fn get_mixer_indicators(channel: Option<u8>, state: State<'_, AppState>) -> Result<([f32; 16], [bool; 16], [bool; 16], [f32; 16], Option<[u8; 2]>), String> {
     let slot = state.engine.lock().map_err(|err| err.to_string())?;
     let engine = slot.as_ref().ok_or("Initialize the audio engine first")?;
     let (routed, active) = engine.midi_output_indicators();
     let (main, monitor) = engine.output_peak_meters_db();
-    Ok((main, routed, active, monitor))
+    let mix = if let Some(channel) = channel.filter(|&channel| channel < 16) {
+        let timeline = state.lyrics.read().map_err(|err| err.to_string())?;
+        Some(timeline.midi_mix.midi_values(channel as usize, engine.current_tick()))
+    } else { None };
+    Ok((main, routed, active, monitor, mix))
 }
 
 #[tauri::command]
-fn play_midi(state: State<'_, AppState>) -> Result<String, String> {
+fn play_midi(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     let mut slot = state.engine.lock().map_err(|_| "Engine lock poisoned".to_string())?;
     let engine = slot.as_mut().ok_or("Initialize the audio engine first")?;
     {
@@ -1958,7 +2091,10 @@ fn play_midi(state: State<'_, AppState>) -> Result<String, String> {
             Ok(id)
         })();
         match record {
-            Ok(id) => *active = Some(ActivePlay { id, started, saved_seconds: 0 }),
+            Ok(id) => {
+                *active = Some(ActivePlay { id, started, saved_seconds: 0 });
+                let _ = app.emit("recent-songs-changed", ());
+            }
             Err(error) => eprintln!("Could not record played song: {error}"),
         }
     }
@@ -2980,7 +3116,14 @@ fn get_mixer_profile(song_key: String, state: State<'_, AppState>) -> Result<Vec
             let mut channels = default_channels(if current_song { timeline.voice_melody_channel } else { None });
             if current_song {
                 for channel in &mut channels {
-                    channel.reverb_depth = timeline.opening_reverb[channel.channel as usize];
+                    let index = channel.channel as usize;
+                    let opening = timeline.midi_mix.opening[index];
+                    channel.volume = opening.volume.unwrap_or(channel.volume);
+                    channel.pan = opening.pan.unwrap_or(channel.pan);
+                    channel.reverb_depth = opening.reverb_depth;
+                    if timeline.bass_channels[index] {
+                        channel.eq[0] = 4;
+                    }
                 }
             }
             channels
@@ -3076,12 +3219,13 @@ fn set_force_midi_out(settings: ForceMidiOut, state: State<'_, AppState>) -> Res
 
 fn apply_current_mixer(engine: &mut FluidSynthEngine, channels: &[MixerChannel], state: &AppState) -> Result<(), String> {
     let force = state.force_midi_out.read().map_err(|err| err.to_string())?;
-    let bass = state.lyrics.read().map_err(|err| err.to_string())?.bass_channels;
-    apply_channel_values(engine, channels, &force, &bass)
+    let timeline = state.lyrics.read().map_err(|err| err.to_string())?;
+    apply_channel_values(engine, channels, &force, &timeline)
 }
 
-fn apply_channel_values(engine: &mut FluidSynthEngine, channels: &[MixerChannel], force: &ForceMidiOut, bass: &[bool; 16]) -> Result<(), String> {
+fn apply_channel_values(engine: &mut FluidSynthEngine, channels: &[MixerChannel], force: &ForceMidiOut, timeline: &LyricTimeline) -> Result<(), String> {
     let momentary_solo = engine.momentary_solo;
+    let tick = engine.current_tick();
     let any_solo = momentary_solo.is_some() || channels.iter().any(|c| c.solo);
     for channel in channels {
         let solo = momentary_solo.map_or(channel.solo, |held| held == channel.channel);
@@ -3091,10 +3235,12 @@ fn apply_channel_values(engine: &mut FluidSynthEngine, channels: &[MixerChannel]
         // Main mute affects speakers only. Monitor Send is pre-mute, while Solo
         // continues to exclude non-soloed channels from both output buses.
         let index = channel.channel as usize;
-        let output = force.output_for(engine.is_detected_percussion(index), bass.get(index).copied().unwrap_or(false))
+        let output = force.output_for(engine.is_detected_percussion(index), timeline.bass_channels.get(index).copied().unwrap_or(false))
             .or(channel.external_midi_output.as_deref());
         engine.set_channel_external_midi_output(channel.channel, output)?;
-        engine.set_channel_mix(channel.channel, channel.volume.min(127), channel.pan)?;
+        let [volume, pan] = timeline.midi_mix.channel_values(channel, tick);
+        engine.set_channel_mix(channel.channel, volume, pan, [channel.volume_override, channel.pan_override])?;
+        engine.set_channel_eq(channel.channel, channel.eq)?;
         engine.set_channel_reverb_send(channel.channel, channel.reverb_depth.min(127))?;
         engine.set_channel_output_muted(channel.channel, effectively_muted)?;
         engine.set_channel_monitor_solo_excluded(channel.channel, monitor_solo_excluded)?;
@@ -4472,6 +4618,7 @@ pub fn run() {
             let playing = Arc::new(AtomicBool::new(false));
             let active_play = Arc::new(Mutex::new(None));
             db.execute_batch(LIBRARY_SONG_EDITS_SCHEMA)?;
+            db.execute_batch(song_suggestions::SCHEMA)?;
             let db = Arc::new(Mutex::new(db));
             let active_mixer = Arc::new(RwLock::new(default_channels(None)));
             let tempo_override: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(None));
@@ -4500,7 +4647,7 @@ pub fn run() {
                                 if let (Ok(channels), Ok(force), Ok(timeline)) =
                                     (mixer_ref.read(), force_midi_ref.read(), lyrics_ref.read())
                                 {
-                                    let _ = apply_channel_values(engine, &channels, &force, &timeline.bass_channels);
+                                    let _ = apply_channel_values(engine, &channels, &force, &timeline);
                                 }
                                 let tick = engine.current_tick();
                                 let total = engine.total_ticks();
@@ -4552,6 +4699,7 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            song_suggestions::prepare_song_suggestions, song_suggestions::suggest_songs,
             list_audio_output_devices, audio_render_progress, list_midi_output_devices, get_force_midi_out, set_force_midi_out, get_wifi_midi_settings, set_wifi_midi_settings, parse_wifi_midi_qr,
             get_virtual_midi_enabled, set_virtual_midi_enabled, send_virtual_midi_test, send_wifi_midi_test, get_midi_output_timing, set_midi_output_timing_trim, get_midi_output_level, set_midi_output_level, set_momentary_solo,
             engine_initialize, reset_audio_engine, analyze_midi_chords, set_audio_output_devices, get_master_volume, set_master_volume, get_output_gain_db, set_output_gain_db, get_output_delays, set_output_delays, play_output_sync_test, get_peak_meters, get_mixer_indicators,

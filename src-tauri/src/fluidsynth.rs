@@ -365,6 +365,8 @@ struct PlaybackRoutingContext {
     programs: [AtomicI32; 16],
     midi_programs: [AtomicI32; 16],
     initial_programs: [AtomicI32; 16],
+    volume_override: [AtomicBool; 16],
+    pan_override: [AtomicBool; 16],
     instrument_override_enabled: [AtomicBool; 16],
     instrument_override_program: [AtomicI32; 16],
     detected_percussion: [AtomicI32; 16],
@@ -424,6 +426,8 @@ impl PlaybackRoutingContext {
             programs: std::array::from_fn(|_| AtomicI32::new(0)),
             midi_programs: std::array::from_fn(|_| AtomicI32::new(0)),
             initial_programs: std::array::from_fn(|_| AtomicI32::new(0)),
+            volume_override: std::array::from_fn(|_| AtomicBool::new(false)),
+            pan_override: std::array::from_fn(|_| AtomicBool::new(false)),
             instrument_override_enabled: std::array::from_fn(|_| AtomicBool::new(false)),
             instrument_override_program: std::array::from_fn(|_| AtomicI32::new(0)),
             detected_percussion: std::array::from_fn(|index| AtomicI32::new(i32::from(detected_percussion[index]))),
@@ -591,6 +595,14 @@ unsafe extern "C" fn route_midi_playback_event(data: *mut c_void, event: *mut c_
 
     if (0..16).contains(&channel) {
         let index = channel as usize;
+        if event_type == 0xB0 {
+            let controller = (context.event_control)(event as *const c_void);
+            if (controller == 7 && context.volume_override[index].load(Ordering::Acquire))
+                || (controller == 10 && context.pan_override[index].load(Ordering::Acquire))
+            {
+                return 0;
+            }
+        }
         let external_handle = context.external_outputs[index].load(Ordering::Acquire);
         if external_handle != 0 {
             // Track bank/program changes even while muted, so unmuting or
@@ -713,6 +725,7 @@ const FX_BUFFER_COUNT: usize = METER_CHANNELS * 2 * 2; // 2 stereo FX buses per 
 
 struct PeakReadings {
     linear: [AtomicU32; METER_CHANNELS],
+    eq_gains: [AtomicU32; METER_CHANNELS],
     // Main mute is independent from the pre-mute Monitor send. Solo exclusion
     // is tracked separately so Solo still isolates both output buses.
     output_muted: [AtomicBool; METER_CHANNELS],
@@ -732,6 +745,7 @@ impl PeakReadings {
     fn new() -> Self {
         Self {
             linear: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            eq_gains: std::array::from_fn(|_| AtomicU32::new(0)),
             output_muted: std::array::from_fn(|_| AtomicBool::new(false)),
             monitor_solo_excluded: std::array::from_fn(|_| AtomicBool::new(false)),
             monitor_send_percent: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -1009,6 +1023,8 @@ struct AudioCallbackContext {
     presentation_clock: PresentationClock,
     synth_frame_offset: usize,
     readings: Arc<PeakReadings>,
+    eq_presets: crate::channel_eq::EqPresets,
+    channel_eq: [crate::channel_eq::ChannelEq; METER_CHANNELS],
     song_gain: f32,
     monitor_ring: Arc<MonitorAudioRing>,
     main_delay: StereoDelayLine,
@@ -1122,10 +1138,15 @@ unsafe fn render_metered_audio_block(context: &mut AudioCallbackContext, frames:
         let chorus_left = &context.fx[fx_base + 2];
         let chorus_right = &context.fx[fx_base + 3];
         let (main_gain, monitor_gain) = context.readings.channel_bus_gains(channel, independent_monitor);
+        let eq = &mut context.channel_eq[channel];
+        let [bass, mid, treble, _] = context.readings.eq_gains[channel].load(Ordering::Relaxed).to_le_bytes();
+        eq.set_gains([bass as i8, mid as i8, treble as i8], &context.eq_presets);
+        let eq_active = eq.is_active();
         let mut peak = 0.0f32;
         for frame in 0..frames {
             let left = dry_left[frame] + fx_left[frame] + chorus_left[frame];
             let right = dry_right[frame] + fx_right[frame] + chorus_right[frame];
+            let (left, right) = if eq_active { eq.process(left, right) } else { (left, right) };
             // Main mute affects speakers only. Monitor Send is intentionally
             // pre-mute, so a muted channel can still be heard in headphones.
             // Solo exclusion remains shared by both buses.
@@ -1824,6 +1845,8 @@ impl FluidSynthEngine {
                 synth,
                 process: api.synth_process,
                 readings: peak_readings.clone(),
+                eq_presets: crate::channel_eq::EqPresets::new(output_sample_rate),
+                channel_eq: std::array::from_fn(|_| crate::channel_eq::ChannelEq::default()),
                 song_gain: 1.0,
                 monitor_ring: monitor_ring.clone(),
                 main_delay: StereoDelayLine::new(output_sample_rate),
@@ -2739,6 +2762,16 @@ impl FluidSynthEngine {
         Ok(())
     }
 
+    pub fn set_channel_eq(&self, channel: u8, gains: [i8; 3]) -> Result<(), String> {
+        let target = self.peak_readings.eq_gains.get(usize::from(channel))
+            .ok_or("MIDI channel must be between 1 and 16.")?;
+        let [bass, mid, treble] = gains.map(|gain| gain.clamp(
+            -crate::channel_eq::MAX_EQ_GAIN_DB, crate::channel_eq::MAX_EQ_GAIN_DB,
+        ) as u8);
+        target.store(u32::from_le_bytes([bass, mid, treble, 0]), Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn set_channel_reverb_send(&mut self, channel: u8, depth: u8) -> Result<(), String> {
         if channel > 15 { return Err("MIDI channel must be between 1 and 16.".into()); }
         // MIDI CC91 is the standard reverb-send controller (0-127).
@@ -2762,8 +2795,13 @@ impl FluidSynthEngine {
         Ok(())
     }
 
-    pub fn set_channel_mix(&mut self, channel: u8, volume: u8, pan: u8) -> Result<(), String> {
+    pub fn set_channel_mix(&mut self, channel: u8, volume: u8, pan: u8, overrides: [bool; 2]) -> Result<(), String> {
         if channel > 15 { return Err("MIDI channel must be between 1 and 16.".into()); }
+        if let Some(context) = &self.routing_context {
+            let index = channel as usize;
+            context.volume_override[index].store(overrides[0], Ordering::Release);
+            context.pan_override[index].store(overrides[1], Ordering::Release);
+        }
         let volume_result = unsafe { (self.api.synth_cc)(self.synth, channel as c_int, 7, volume.min(127) as c_int) };
         let pan_result = unsafe { (self.api.synth_cc)(self.synth, channel as c_int, 10, pan.min(127) as c_int) };
         if volume_result != 0 || pan_result != 0 {

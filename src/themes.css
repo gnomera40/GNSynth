@@ -224,7 +224,7 @@
 
 /* One control palette for touch and desktop controls, including mute and solo. */
 :root[data-theme] :is(
-  .btn:not(:where(.btn-primary, .song-play-btn)), .dock-utility-btn, .preferences-close, .preferences-mobile-menu-toggle,
+  .btn:not(:where(.btn-primary, .song-play-btn, .channel-eq-output-actions .btn)), .dock-utility-btn, .preferences-close, .preferences-mobile-menu-toggle,
   .library-menu-close, .queue-close, .queue-drag-handle,
   .queue-remove, .queue-clear, .song-state-btn, .lyrics-font-controls button,
   .playback-dock .dock-transport button:not(.play-btn:enabled), .playback-dock .dock-stepper button, .metronome-toggle,
