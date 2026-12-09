@@ -724,6 +724,10 @@ struct PeakReadings {
     callback_errors: AtomicU64,
 }
 
+fn peak_db(peak: f32) -> f32 {
+    if peak <= 0.000_001 { -60.0 } else { (20.0 * peak.log10()).clamp(-60.0, 6.0) }
+}
+
 impl PeakReadings {
     fn new() -> Self {
         Self {
@@ -739,11 +743,61 @@ impl PeakReadings {
     }
 
     fn as_db(&self) -> Vec<f32> {
-        self.linear.iter().map(|v| {
-            let peak = f32::from_bits(v.load(Ordering::Relaxed)).max(0.0);
-            if peak <= 0.000_001 { -60.0 } else { (20.0 * peak.log10()).clamp(-60.0, 6.0) }
-        }).collect()
+        self.linear.iter().map(|v| peak_db(f32::from_bits(v.load(Ordering::Relaxed)))).collect()
     }
+
+    fn channel_bus_gains(&self, channel: usize, independent_monitor: bool) -> (f32, f32) {
+        let main = if self.output_muted[channel].load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+        let monitor = if !independent_monitor {
+            main
+        } else if self.monitor_solo_excluded[channel].load(Ordering::Relaxed) {
+            0.0
+        } else {
+            self.monitor_send_percent[channel].load(Ordering::Relaxed).min(100) as f32 * 0.01
+        };
+        (main, monitor)
+    }
+
+    fn output_peaks_db(&self, main_level: f32, monitor_level: f32) -> ([f32; METER_CHANNELS], [f32; METER_CHANNELS]) {
+        let independent_monitor = self.monitor_mode_enabled.load(Ordering::Relaxed);
+        let song_gain = f32::from_bits(self.song_gain.load(Ordering::Relaxed));
+        let mut main = [-60.0; METER_CHANNELS];
+        let mut monitor = [-60.0; METER_CHANNELS];
+        for channel in 0..METER_CHANNELS {
+            let peak = f32::from_bits(self.linear[channel].load(Ordering::Relaxed)) * song_gain;
+            let (main_gain, monitor_gain) = self.channel_bus_gains(channel, independent_monitor);
+            // Show pre-mute activity on the Main meter while the channel is muted.
+            main[channel] = peak_db(if main_gain == 0.0 { peak } else { peak * main_level });
+            monitor[channel] = peak_db(peak * monitor_gain * monitor_level);
+        }
+        (main, monitor)
+    }
+}
+
+#[test]
+fn output_peak_meters_follow_independent_and_mirrored_monitor_routing() {
+    let readings = PeakReadings::new();
+    readings.linear[0].store(0.5f32.to_bits(), Ordering::Relaxed);
+    readings.linear[1].store(0.5f32.to_bits(), Ordering::Relaxed);
+    readings.output_muted[0].store(true, Ordering::Relaxed);
+    readings.monitor_send_percent[0].store(50, Ordering::Relaxed);
+    readings.monitor_send_percent[1].store(100, Ordering::Relaxed);
+    readings.monitor_solo_excluded[1].store(true, Ordering::Relaxed);
+
+    let (main, monitor) = readings.output_peaks_db(1.0, 0.5);
+    assert_eq!(main[0], peak_db(0.5));
+    assert_eq!(monitor[0], peak_db(0.125));
+    assert_eq!(main[1], peak_db(0.5));
+    assert_eq!(monitor[1], -60.0);
+
+    readings.monitor_mode_enabled.store(false, Ordering::Relaxed);
+    let (_, monitor) = readings.output_peaks_db(1.0, 1.0);
+    assert_eq!(monitor[0], -60.0);
+    assert_eq!(monitor[1], peak_db(0.5));
+    assert_eq!(readings.output_peaks_db(1.0, 0.0).1, [-60.0; METER_CHANNELS]);
+    let (main, _) = readings.output_peaks_db(0.0, 1.0);
+    assert_eq!(main[0], peak_db(0.5));
+    assert_eq!(main[1], -60.0);
 }
 
 // Single-producer/single-consumer stereo FIFO. The main CPAL callback is the
@@ -1057,6 +1111,7 @@ unsafe fn render_metered_audio_block(context: &mut AudioCallbackContext, frames:
         return false;
     }
 
+    let independent_monitor = context.readings.monitor_mode_enabled.load(Ordering::Relaxed);
     for channel in 0..METER_CHANNELS {
         let dry_left = &context.dry[channel * 2];
         let dry_right = &context.dry[channel * 2 + 1];
@@ -1066,6 +1121,7 @@ unsafe fn render_metered_audio_block(context: &mut AudioCallbackContext, frames:
         let fx_right = &context.fx[fx_base + 1];
         let chorus_left = &context.fx[fx_base + 2];
         let chorus_right = &context.fx[fx_base + 3];
+        let (main_gain, monitor_gain) = context.readings.channel_bus_gains(channel, independent_monitor);
         let mut peak = 0.0f32;
         for frame in 0..frames {
             let left = dry_left[frame] + fx_left[frame] + chorus_left[frame];
@@ -1073,18 +1129,13 @@ unsafe fn render_metered_audio_block(context: &mut AudioCallbackContext, frames:
             // Main mute affects speakers only. Monitor Send is intentionally
             // pre-mute, so a muted channel can still be heard in headphones.
             // Solo exclusion remains shared by both buses.
-            if !context.readings.output_muted[channel].load(Ordering::Relaxed) {
+            if main_gain > 0.0 {
                 context.mix_left[frame] += left;
                 context.mix_right[frame] += right;
             }
-            if context.readings.monitor_mode_enabled.load(Ordering::Relaxed)
-                && !context.readings.monitor_solo_excluded[channel].load(Ordering::Relaxed)
-            {
-                let send = context.readings.monitor_send_percent[channel].load(Ordering::Relaxed).min(100) as f32 * 0.01;
-                if send > 0.0 {
-                    context.monitor_mix_left[frame] += left * send;
-                    context.monitor_mix_right[frame] += right * send;
-                }
+            if independent_monitor && monitor_gain > 0.0 {
+                context.monitor_mix_left[frame] += left * monitor_gain;
+                context.monitor_mix_right[frame] += right * monitor_gain;
             }
             peak = peak.max(left.abs()).max(right.abs());
         }
@@ -1094,7 +1145,7 @@ unsafe fn render_metered_audio_block(context: &mut AudioCallbackContext, frames:
     // When Monitor Mode is off, mirror the exact Main program mix (including
     // Main mute state) to the Monitor bus. The independent Monitor-only
     // metronome is intentionally disabled in this mode below.
-    if !context.readings.monitor_mode_enabled.load(Ordering::Relaxed) {
+    if !independent_monitor {
         context.monitor_mix_left[..frames].copy_from_slice(&context.mix_left[..frames]);
         context.monitor_mix_right[..frames].copy_from_slice(&context.mix_right[..frames]);
     }
@@ -1562,6 +1613,7 @@ pub struct FluidSynthEngine {
     midi_timing: Arc<Scheduler>,
     external_midi_handles: [usize; 16],
     external_midi_device_ids: [Option<MidiOutputRoute>; 16],
+    pub(crate) momentary_solo: Option<u8>,
     #[cfg(target_os = "windows")]
     local_midi_handles: std::collections::HashMap<u32, usize>,
 }
@@ -1888,6 +1940,7 @@ impl FluidSynthEngine {
                 midi_timing,
                 external_midi_handles: [0; 16],
                 external_midi_device_ids: [None; 16],
+                momentary_solo: None,
                 #[cfg(target_os = "windows")]
                 local_midi_handles: std::collections::HashMap::new(),
             })
@@ -2994,6 +3047,16 @@ impl FluidSynthEngine {
 
     /// Returns true audio peak levels (dBFS) from each isolated MIDI channel bus.
     pub fn peak_meters_db(&self) -> Vec<f32> { self.peak_readings.as_db() }
+
+    pub fn output_peak_meters_db(&self) -> ([f32; METER_CHANNELS], [f32; METER_CHANNELS]) {
+        let main_level = if self.main_output_enabled.load(Ordering::Relaxed) {
+            self.peak_readings.main_output_percent.load(Ordering::Relaxed) as f32 * 0.01
+        } else { 0.0 };
+        let monitor_level = if self.monitor_stream.is_some() {
+            self.monitor_output_percent.load(Ordering::Relaxed) as f32 * 0.01
+        } else { 0.0 };
+        self.peak_readings.output_peaks_db(main_level, monitor_level)
+    }
 
     pub fn soundfont_id(&self) -> Option<i32> { self.soundfont_id }
     pub fn midi_loaded(&self) -> bool { self.midi_loaded }

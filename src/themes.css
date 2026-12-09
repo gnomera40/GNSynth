@@ -12,12 +12,26 @@
   --accent: #ffad64;
   --accent-fill: #ed8627;
   --on-accent: #201206;
+  --midi-activity: #6fb7ca;
+  --monitor-meter-fill: #6ca6ee;
+  --orange-fill: #ed8627;
+  --on-orange-fill: #201206;
+  --mute-fill: #a72f36;
+  --mute-edge: #e57578;
+  --solo-fill: #235ca6;
+  --solo-edge: #7aabeb;
+  --midi-on-selection: #143940;
   --selected: #3e2c20;
   --selected-text: #ffd0a6;
   --danger: #ffb5b6;
   --danger-panel: #482629;
   --success: #a9e4c3;
   --success-panel: #203a2f;
+}
+
+:root[data-color-scheme="light"] {
+  --midi-activity: #216374;
+  --monitor-meter-fill: #235ca6;
 }
 
 :root[data-theme="light"] {
@@ -150,7 +164,7 @@
   border-color: var(--success);
 }
 
-:root[data-theme] :is(.channel-strip, .mixer-section.mobile-drawer-visible .channel-strip.mobile-channel-active, .channel-tile-wrap > .channel-tile, .mixer-output-faders, .queue-track, .top-song-menu .library-list, .playlist-track-list, .playlist-options-row) {
+:root[data-theme] :is(.channel-strip, .mixer-section.mobile-drawer-visible .channel-strip.mobile-channel-active, .channel-tile-wrap > .channel-tile, .mixer-output-faders, .queue-track, .top-song-menu .library-list, .playlist-track-list) {
   background: var(--panel) !important;
   color: var(--text);
   border-color: var(--line) !important;
@@ -159,24 +173,37 @@
   background: var(--surface) !important;
   opacity: 1;
 }
-:root[data-theme] :is(.mixer-section .channel-strip.strip-solo, .mixer-section .channel-tile-wrap > .channel-tile.is-selected, .mixer-section .channel-tile-wrap > .channel-tile.is-solo, .played-songs-list .library-song-selected, .top-song-menu .library-song-selected, .playlist-track.playlist-track-playing) {
+:root[data-theme] :is(.mixer-section .channel-strip.strip-solo, .mixer-section .channel-tile-wrap > .channel-tile.is-solo, .played-songs-list .library-song-selected, .top-song-menu .library-song-selected, .playlist-track.playlist-track-playing) {
   background: var(--selected) !important;
   color: var(--selected-text);
   border-color: var(--accent) !important;
 }
+:root[data-theme] .mixer-section .channel-tile-wrap > .channel-tile.is-selected {
+  --midi-activity: var(--midi-on-selection);
+  background: var(--orange-fill) !important;
+  border-color: var(--orange-fill) !important;
+  color: var(--on-orange-fill);
+  opacity: 1;
+}
 :root[data-theme] :is(.channel-tile-meter, .mixer-section .meter-track, .lyrics-progress, .dock-beat-indicator span) {
   background: var(--line) !important;
 }
-:root[data-theme] :is(.channel-tile.is-selected .channel-tile-led, .channel-tile-meter-fill, .lyrics-progress > span, .dock-beat-indicator span.beat-active, .queue-count-banner) {
+:root[data-theme] :is(.lyrics-progress > span, .dock-beat-indicator span.beat-active, .queue-count-banner) {
   background: var(--accent-fill) !important;
 }
 :root[data-theme] .queue-count-banner { color: var(--on-accent); }
 :root[data-theme] :is(.channel-number, .channel-tile .channel-tile-top, .mixer-output-level b, .queue-modal-header h2 span, .lyrics-countdown, .lyrics-current .word-highlight) {
   color: var(--accent) !important;
 }
+:root[data-theme] .channel-tile.is-selected :is(.channel-tile-top, .channel-tile-state) {
+  color: var(--on-orange-fill) !important;
+}
+:root[data-theme] .preferences-window .midi-output-card .midi-port-available {
+  color: var(--midi-activity);
+}
 :root[data-theme] .workspace-panels .lyrics-lines-viewport .lyrics-current { color: var(--text) !important; }
 :root[data-theme] .workspace-panels .lyrics-lines-viewport .lyrics-upcoming { color: var(--muted) !important; }
-:root[data-theme] :is(.channel-strip .muted-state-label, .channel-tile.is-muted .channel-tile-state, .channel-sf-status.is-error, .audio-device-error) {
+:root[data-theme] :is(.channel-tile.is-muted .channel-tile-state, .channel-sf-status.is-error, .audio-device-error) {
   color: var(--danger) !important;
 }
 :root[data-theme] .channel-sf-status.is-ready { color: var(--success); }
@@ -197,13 +224,12 @@
 
 /* One control palette for touch and desktop controls, including mute and solo. */
 :root[data-theme] :is(
-  .btn, .dock-utility-btn, .preferences-close, .preferences-mobile-menu-toggle,
-  .mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger,
-  .mobile-drawer-visible .mobile-panel-close, .library-menu-close, .queue-close, .queue-drag-handle,
-  .queue-remove, .queue-clear, .queue-done, .song-state-btn, .lyrics-font-controls button, .playlist-tools-menu > summary,
-  .playback-dock .dock-transport button, .playback-dock .dock-stepper button, .metronome-toggle,
-  .mixer-section .monitor-mode-toggle, .mixer-section .quick-mute-toggle, .mixer-section .unmute-all-toggle,
-  .mixer-section .channel-tile-actions .tile-toggle, .mixer-section .channel-actions button
+  .btn:not(:where(.btn-primary, .song-play-btn)), .dock-utility-btn, .preferences-close, .preferences-mobile-menu-toggle,
+  .library-menu-close, .queue-close, .queue-drag-handle,
+  .queue-remove, .queue-clear, .song-state-btn, .lyrics-font-controls button,
+  .playback-dock .dock-transport button:not(.play-btn:enabled), .playback-dock .dock-stepper button, .metronome-toggle,
+  .mixer-section .quick-mute-toggle, .mixer-section .unmute-all-toggle,
+  .mixer-section .channel-tile-actions .tile-toggle:not(:where([aria-pressed="true"])), .mixer-section .channel-actions button
 ) {
   background: var(--control) !important;
   border-color: var(--line) !important;
@@ -215,30 +241,70 @@
 :root[data-color-scheme="dark"] :is(.btn, .preferences-close, .mixer-section button):hover:not(:disabled) {
   filter: brightness(1.14);
 }
-:root[data-theme] :is(.btn-primary, .song-play-btn, .queue-done, .playback-dock .dock-transport .play-btn:not(:disabled)) {
+:root[data-theme] :is(.btn-primary, .queue-done) {
   background: var(--accent-fill) !important;
   border-color: var(--accent-fill) !important;
   color: var(--on-accent) !important;
 }
-:root[data-theme] :is(.btn-danger, .dock-panic-button, .queue-remove, .quick-mute-toggle, .mixer-section .channel-tile-actions .tile-mute.is-active, .mixer-section .channel-actions .active-mute) {
+:root[data-theme] .song-play-btn {
+  background: var(--orange-fill) !important;
+  border-color: var(--orange-fill) !important;
+  color: var(--on-orange-fill) !important;
+}
+:root[data-theme] .playback-dock .dock-transport .play-btn:enabled {
+  background-color: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: var(--on-accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-theme] .playback-dock .dock-transport .play-btn:enabled {
+    animation: play-button-pulse 1.3s ease-in-out infinite;
+  }
+}
+@keyframes play-button-pulse {
+  0%, 100% { background-color: var(--accent-fill); }
+  50% { background-color: color-mix(in srgb, var(--accent-fill) 56%, var(--play-pulse-tint, white)); }
+}
+:root[data-color-scheme="light"] {
+  --play-pulse-tint: black;
+}
+:root[data-theme] :is(.btn-danger, .dock-panic-button, .queue-remove, .quick-mute-toggle, .mixer-section .channel-actions .active-mute) {
   background: var(--danger-panel) !important;
   border-color: var(--danger) !important;
   color: var(--danger) !important;
 }
-:root[data-theme] :is(.unmute-all-toggle, .monitor-mode-toggle.is-active) {
+:root[data-theme] .unmute-all-toggle {
   background: var(--success-panel) !important;
   border-color: var(--success) !important;
   color: var(--success) !important;
+}
+.mixer-section .monitor-mode-toggle[aria-pressed="true"] {
+  background: var(--orange-fill);
+  border-color: var(--orange-fill);
+  color: var(--on-orange-fill);
 }
 :root[data-theme] .metronome-control > .metronome-toggle.is-active {
   background: #ed8627 !important;
   border-color: #ed8627 !important;
   color: #201304 !important;
 }
-:root[data-theme] :is(.mixer-section .channel-tile-actions .tile-solo.is-active, .mixer-section .channel-actions .active-solo, .mobile-primary-nav .song-library-trigger[aria-expanded="true"]) {
+:root[data-theme] .mixer-section .channel-actions .active-solo {
   background: var(--selected) !important;
   border-color: var(--accent) !important;
   color: var(--selected-text) !important;
+}
+:root[data-theme] .mixer-section :is(.channel-tile-actions .tile-toggle, .channel-strip-toggles .toggle)[aria-pressed="true"] {
+  background: var(--active-toggle-fill) !important;
+  border-color: var(--active-toggle-edge) !important;
+  color: #fff !important;
+}
+.mixer-section :is(.tile-mute, .channel-strip-toggles .active-mute) {
+  --active-toggle-fill: var(--mute-fill);
+  --active-toggle-edge: var(--mute-edge);
+}
+.mixer-section :is(.tile-solo, .channel-strip-toggles .active-solo) {
+  --active-toggle-fill: var(--solo-fill);
+  --active-toggle-edge: var(--solo-edge);
 }
 :root[data-theme] :is(select, select option, textarea, input:not([type="range"], [type="checkbox"], [type="radio"], [type="file"]), .mixer-section .channel-strip select option) {
   background: var(--control) !important;
@@ -274,7 +340,7 @@
   :root[data-theme] .mobile-primary-nav { overflow: visible !important; }
 }
 @media (hover: hover) {
-  :root[data-theme] :is(.mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger:not([aria-expanded="true"])):hover {
+  :root[data-theme] :is(.mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger):not([aria-expanded="true"]):hover {
     background: var(--hover) !important;
   }
 }
@@ -487,15 +553,7 @@ button[data-icon-only] {
 }
 
 :root[data-theme] .android-app :is(
-  .mobile-primary-nav > button, .mobile-primary-nav .song-library-trigger
-):is([aria-pressed="true"], [aria-expanded="true"]) {
-  background: var(--selected) !important;
-  border-color: var(--accent) !important;
-  color: var(--selected-text) !important;
-}
-
-:root[data-theme] .android-app :is(
-  .dock-utility-btn, .dock-transport button, .mobile-panel-close, .lyrics-font-controls button
+  .dock-utility-btn, .dock-transport button, .lyrics-font-controls button
 ) {
   border-radius: var(--mobile-control-radius);
 }
@@ -531,22 +589,30 @@ button[data-icon-only] {
   border-radius: var(--mobile-control-radius) !important;
 }
 
-:root[data-theme] .android-app .top-song-menu :is(.library-search, .library-menu-close),
-:root[data-theme] .android-app .mobile-primary-nav:has(.top-song-library.is-open) > button,
-:root[data-theme] .android-app .mobile-primary-nav .top-song-library.is-open .song-library-trigger {
+:root[data-theme] .android-app .top-song-menu :is(.library-search, .library-menu-close) {
   border-color: transparent !important;
   box-shadow: none;
 }
 
 :root[data-theme] .app-shell .mobile-primary-nav > .top-song-library > .song-library-trigger {
   justify-content: center;
-  border-color: #ed8627 !important;
-  background: #ed8627 !important;
-  color: #211305 !important;
+  border-color: var(--mobile-edge, var(--line)) !important;
+  background: var(--control) !important;
+  color: var(--text) !important;
 }
 
-:root[data-theme] .app-shell .mobile-primary-nav > .top-song-library > .song-library-trigger:is(:hover, [aria-expanded="true"]) {
-  background: #ff9f48 !important;
+:root[data-theme] .app-shell :is(
+  .mobile-primary-nav > button[aria-expanded="true"],
+  .mobile-primary-nav .song-library-trigger[aria-expanded="true"]
+) {
+  background: var(--orange-fill) !important;
+  border-color: var(--orange-fill) !important;
+  color: var(--on-orange-fill) !important;
+}
+:root[data-theme] .mobile-primary-nav .queue-nav-button[aria-expanded="true"] .queue-count-banner {
+  background: var(--on-orange-fill) !important;
+  color: var(--orange-fill);
+  box-shadow: none;
 }
 
 :root[data-theme] .android-app .top-song-menu .library-song {
@@ -582,7 +648,7 @@ button[data-icon-only] {
 
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
   .android-app .mobile-primary-nav .top-song-menu.is-closed {
-    transform: translate3d(0, 12px, 0) !important;
+    transform: translate3d(0, -12px, 0) !important;
     transition: opacity 140ms ease, transform 180ms ease-in, visibility 0s linear 180ms !important;
   }
 

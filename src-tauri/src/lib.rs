@@ -9,7 +9,7 @@ use fluidsynth::{FluidSynthEngine, MidiOutputLevel};
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 use pbkdf2::pbkdf2_hmac;
 use rand::{rngs::OsRng, RngCore};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use serde_json::json;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -114,8 +114,9 @@ fn recent_songs(db: &Connection) -> rusqlite::Result<Vec<SongEntry>> {
     let mut query = db.prepare(
         "SELECT COALESCE(i.title, p.title), p.path, COALESCE(i.number, p.number)
          FROM played_songs p
-         LEFT JOIN indexed_songs i ON i.path = p.path
+         LEFT JOIN library_song_catalog i ON i.path = p.path
          WHERE p.id IN (SELECT MAX(id) FROM played_songs GROUP BY path)
+           AND NOT EXISTS(SELECT 1 FROM library_song_edits e WHERE e.path=p.path AND e.hidden=1)
          ORDER BY p.id DESC
          LIMIT 15",
     )?;
@@ -138,14 +139,15 @@ fn recent_songs_uses_latest_play_per_path_and_limits_results() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
         "CREATE TABLE played_songs (id INTEGER PRIMARY KEY, path TEXT, title TEXT, number TEXT);
-         CREATE TABLE indexed_songs (path TEXT PRIMARY KEY, title TEXT, number TEXT);"
+         CREATE TABLE indexed_songs (directory TEXT DEFAULT '', path TEXT PRIMARY KEY, title TEXT, number TEXT);"
     ).unwrap();
     for index in 1..=17 {
         let path = format!("{index}.mid");
         db.execute("INSERT INTO played_songs(path,title) VALUES (?1,?1)", [&path]).unwrap();
     }
     db.execute("INSERT INTO played_songs(path,title) VALUES ('2.mid','Older song replayed')", []).unwrap();
-    db.execute("INSERT INTO indexed_songs VALUES ('2.mid','Renamed song','2')", []).unwrap();
+    db.execute_batch(LIBRARY_SONG_EDITS_SCHEMA).unwrap();
+    db.execute("INSERT INTO indexed_songs(path,title,number) VALUES ('2.mid','Renamed song','2')", []).unwrap();
 
     let songs = recent_songs(&db).unwrap();
     let paths: Vec<_> = songs.iter().map(|song| song.path.as_str()).collect();
@@ -429,7 +431,7 @@ struct SongEntry {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct IndexedLibrary { directory: String, songs: Vec<SongEntry> }
+struct IndexedLibrary { directory: String, songs: Vec<SongEntry>, removed_songs: Vec<SongEntry> }
 
 #[derive(Clone, Serialize)]
 struct PlaylistEntry {
@@ -542,9 +544,10 @@ struct MixerChannel {
     solo: bool,
 }
 
-fn default_channels() -> Vec<MixerChannel> {
+fn default_channels(voice_melody_channel: Option<u8>) -> Vec<MixerChannel> {
+    let muted_channel = voice_melody_channel.unwrap_or(0);
     (0..16).map(|channel| MixerChannel {
-        channel, volume: 100, pan: 64, reverb_depth: 0, monitor_send: if channel == 1 || channel == 9 { 100 } else { 0 }, external_midi_output: None, muted: channel == 0, solo: false,
+        channel, volume: 100, pan: 64, reverb_depth: 0, monitor_send: if channel == 1 || channel == 9 { 100 } else { 0 }, external_midi_output: None, muted: channel == muted_channel, solo: false,
     }).collect()
 }
 
@@ -779,6 +782,124 @@ fn detect_bass_channels(smf: &Smf<'_>) -> [bool; 16] {
     detected
 }
 
+fn detect_voice_melody_channel(smf: &Smf<'_>, percussion: &[bool; 16], bass: &[bool; 16]) -> Option<u8> {
+    use std::collections::HashSet;
+
+    let mut onsets: [HashSet<u64>; 16] = std::array::from_fn(|_| HashSet::new());
+    let mut named = [false; 16];
+    let mut linked_lyrics = [false; 16];
+    let mut lyric_ticks = HashSet::new();
+
+    for track in &smf.tracks {
+        let mut tick = 0;
+        let mut note_channels = HashSet::new();
+        let mut prefixes = HashSet::new();
+        let mut named_melody = false;
+        let mut has_lyrics = false;
+        for event in track {
+            tick += u64::from(event.delta.as_int());
+            match event.kind {
+                TrackEventKind::Meta(MetaMessage::TrackName(bytes) | MetaMessage::InstrumentName(bytes)) => {
+                    let name = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+                    let words: Vec<_> = name.split(|c: char| !c.is_ascii_alphabetic()).collect();
+                    named_melody |= words.iter().any(|&word| matches!(word, "melody" | "vocal" | "vocals" | "voice" | "singer"))
+                        && !words.iter().any(|&word| matches!(word, "backing" | "harmony" | "choir" | "chorus" | "background"));
+                }
+                TrackEventKind::Meta(MetaMessage::MidiChannel(channel)) => {
+                    prefixes.insert(usize::from(channel.as_int()));
+                }
+                TrackEventKind::Meta(MetaMessage::Lyric(bytes)) if bytes.iter().any(|&byte| byte.is_ascii_alphanumeric() || !byte.is_ascii()) => {
+                    has_lyrics = true;
+                    lyric_ticks.insert(tick);
+                }
+                TrackEventKind::Midi { channel, message: MidiMessage::NoteOn { vel, .. } } if vel.as_int() > 0 => {
+                    let channel = usize::from(channel.as_int());
+                    if !percussion[channel] {
+                        note_channels.insert(channel);
+                        onsets[channel].insert(tick);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let channel = if prefixes.len() == 1 {
+            prefixes.into_iter().next()
+        } else if note_channels.len() == 1 {
+            note_channels.into_iter().next()
+        } else {
+            None
+        };
+        if let Some(channel) = channel {
+            named[channel] |= named_melody;
+            linked_lyrics[channel] |= has_lyrics && !bass[channel];
+        }
+    }
+
+    for candidates in [named, linked_lyrics] {
+        let mut active = (0..16).filter(|&channel| candidates[channel] && !onsets[channel].is_empty());
+        if let (Some(channel), None) = (active.next(), active.next()) {
+            return Some(channel as u8);
+        }
+    }
+    if lyric_ticks.len() < 4 {
+        return None;
+    }
+    // Separate karaoke lyric tracks can identify the melody by its note onsets.
+    let mut scores: Vec<_> = (0..16).filter(|&channel| !bass[channel])
+        .map(|channel| (onsets[channel].intersection(&lyric_ticks).count(), channel))
+        .collect();
+    scores.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let &(matches, channel) = scores.first()?;
+    let runner_up = scores.get(1).map_or(0, |score| score.0);
+    (matches >= 4 && matches * 2 >= lyric_ticks.len() && matches >= runner_up + 2).then_some(channel as u8)
+}
+
+#[test]
+fn voice_melody_detection_uses_track_cues_and_requires_clear_lyric_alignment() {
+    fn note(channel: u8, delta: u32) -> midly::TrackEvent<'static> {
+        midly::TrackEvent {
+            delta: delta.into(),
+            kind: TrackEventKind::Midi {
+                channel: channel.into(),
+                message: MidiMessage::NoteOn { key: 60.into(), vel: 80.into() },
+            },
+        }
+    }
+
+    fn meta(message: MetaMessage<'static>, delta: u32) -> midly::TrackEvent<'static> {
+        midly::TrackEvent { delta: delta.into(), kind: TrackEventKind::Meta(message) }
+    }
+
+    let mut smf = Smf::new(midly::Header::new(midly::Format::Parallel, Timing::Metrical(96.into())));
+    let flags = [false; 16];
+    smf.tracks = vec![
+        vec![meta(MetaMessage::TrackName(b"Backing Vocals"), 0), note(0, 0)],
+        vec![meta(MetaMessage::TrackName(b"Lead Vocals"), 0), note(3, 0)],
+    ];
+    let detected = detect_voice_melody_channel(&smf, &flags, &flags);
+    assert_eq!(detected, Some(3));
+    let muted: Vec<_> = default_channels(detected).into_iter().filter(|channel| channel.muted).map(|channel| channel.channel).collect();
+    assert_eq!(muted, [3]);
+
+    smf.tracks = vec![
+        vec![meta(MetaMessage::MidiChannel(5.into()), 0), meta(MetaMessage::Lyric(b"Sing"), 0)],
+        vec![note(5, 0), note(0, 0)],
+    ];
+    assert_eq!(detect_voice_melody_channel(&smf, &flags, &flags), Some(5));
+
+    smf.tracks = vec![
+        (0..5).map(|_| meta(MetaMessage::Lyric(b"word"), 96)).collect(),
+        (0..5).map(|_| note(6, 96)).collect(),
+        (0..5).map(|_| note(0, 192)).collect(),
+    ];
+    assert_eq!(detect_voice_melody_channel(&smf, &flags, &flags), Some(6));
+    smf.tracks[2] = (0..5).map(|_| note(0, 96)).collect();
+    let detected = detect_voice_melody_channel(&smf, &flags, &flags);
+    assert_eq!(detected, None);
+    let muted: Vec<_> = default_channels(detected).into_iter().filter(|channel| channel.muted).map(|channel| channel.channel).collect();
+    assert_eq!(muted, [0]);
+}
+
 fn percussion_sysex_channel(bytes: &[u8]) -> Option<usize> {
     match bytes.strip_suffix(&[0xf7]).unwrap_or(bytes) {
         [0x41, device, 0x42, 0x12, 0x40, block @ 0x10..=0x1f, 0x15, map @ 1..=2, checksum]
@@ -815,6 +936,7 @@ struct LyricTimeline {
     program_cues: Vec<ProgramCue>,
     percussion_channels: [bool; 16],
     bass_channels: [bool; 16],
+    voice_melody_channel: Option<u8>,
     opening_reverb: [u8; 16],
 }
 
@@ -1725,7 +1847,16 @@ async fn load_midi(path: String, fade_ms: Option<u64>, reset_song: Option<bool>,
             let title = Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled MIDI").to_string();
             LyricTimeline { song_title: title, detected_tempo: detect_midi_tempo(&smf), time_signature_map: detect_midi_time_signatures(&smf), ..LyricTimeline::default() }
         });
+        // Imported MIDI files have content-derived filenames. Use the title
+        // saved in the library so the app and LAN displays show the song name.
+        let library_title: Option<String> = db.lock().map_err(|_| "Database lock poisoned".to_string())?
+            .query_row("SELECT title FROM library_song_catalog WHERE path=?1", [&path], |row| row.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        if let Some(title) = library_title.filter(|title| !title.trim().is_empty()) {
+            timeline.song_title = title;
+        }
         timeline.bass_channels = detect_bass_channels(&smf);
+        timeline.voice_melody_channel = detect_voice_melody_channel(&smf, &detected_percussion, &timeline.bass_channels);
         timeline.percussion_channels = detected_percussion;
         timeline.opening_reverb = opening_midi_reverb(&smf);
         timeline.song_path = path;
@@ -1788,11 +1919,12 @@ fn get_peak_meters(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
 }
 
 #[tauri::command]
-fn get_mixer_indicators(state: State<'_, AppState>) -> Result<(Vec<f32>, [bool; 16], [bool; 16]), String> {
+fn get_mixer_indicators(state: State<'_, AppState>) -> Result<([f32; 16], [bool; 16], [bool; 16], [f32; 16]), String> {
     let slot = state.engine.lock().map_err(|err| err.to_string())?;
     let engine = slot.as_ref().ok_or("Initialize the audio engine first")?;
     let (routed, active) = engine.midi_output_indicators();
-    Ok((engine.peak_meters_db(), routed, active))
+    let (main, monitor) = engine.output_peak_meters_db();
+    Ok((main, routed, active, monitor))
 }
 
 #[tauri::command]
@@ -1814,7 +1946,7 @@ fn play_midi(state: State<'_, AppState>) -> Result<String, String> {
             transaction.execute(
                 "INSERT INTO played_songs(path, title, number)
                  SELECT ?1, COALESCE(i.title, ?2), i.number
-                 FROM (SELECT 1) LEFT JOIN indexed_songs i ON i.path=?1",
+                 FROM (SELECT 1) LEFT JOIN library_song_catalog i ON i.path=?1",
                 params![timeline.song_path, timeline.song_title],
             )?;
             let id = transaction.last_insert_rowid();
@@ -2063,7 +2195,7 @@ fn resolve_midi_path(path: &str) -> Result<String, String> {
 #[tauri::command]
 async fn scan_midi_zip(archive_path: String, state: State<'_, AppState>) -> Result<Vec<SongEntry>, String> {
     let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || index_midi_zip(&archive_path, &db, false))
+    tauri::async_runtime::spawn_blocking(move || index_midi_zip(&archive_path, &db, false, false))
         .await.map_err(|error| format!("MIDI indexing worker failed: {error}"))?
 }
 
@@ -2073,25 +2205,28 @@ fn is_backend_ready(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-async fn index_starter_library(archive_path: String, state: State<'_, AppState>) -> Result<(), String> {
+async fn index_starter_library(archive_path: String, restore: Option<bool>, state: State<'_, AppState>) -> Result<(), String> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let indexed_path = {
+        let indexed = {
             let db = db.lock().map_err(|_| "Database lock poisoned".to_string())?;
             db.query_row(
-                "SELECT value FROM app_text_settings WHERE key='starter_library_directory'",
-                [],
-                |row| row.get::<_, String>(0),
-            ).optional().map_err(|e| e.to_string())?
+                "SELECT EXISTS(SELECT 1 FROM app_text_settings s
+                 WHERE s.key='starter_library_directory' AND s.value=?1
+                 AND EXISTS(SELECT 1 FROM indexed_songs WHERE directory=s.value))",
+                [&archive_path],
+                |row| row.get::<_, bool>(0),
+            ).map_err(|e| e.to_string())?
         };
-        if indexed_path.as_deref() != Some(archive_path.as_str()) {
-            index_midi_zip(&archive_path, &db, true)?;
+        let restore = restore.unwrap_or(false);
+        if restore || !indexed {
+            index_midi_zip(&archive_path, &db, true, restore)?;
         }
         Ok(())
     }).await.map_err(|e| format!("MIDI indexing worker failed: {}", e))?
 }
 
-fn index_midi_zip(archive_path: &str, db: &Mutex<Connection>, bundled: bool) -> Result<Vec<SongEntry>, String> {
+fn index_midi_zip(archive_path: &str, db: &Mutex<Connection>, bundled: bool, restore: bool) -> Result<Vec<SongEntry>, String> {
     let file = std::fs::File::open(archive_path)
         .map_err(|e| format!("Could not open MIDI ZIP: {}", e))?;
     let mut archive = ZipArchive::new(file)
@@ -2145,6 +2280,13 @@ fn index_midi_zip(archive_path: &str, db: &Mutex<Connection>, bundled: bool) -> 
         "INSERT INTO app_text_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![if bundled { "starter_library_directory" } else { "last_library_directory" }, archive_path]
     ).map_err(|e| e.to_string())?;
+    if restore {
+        tx.execute(
+            "UPDATE library_song_edits SET hidden=0 WHERE hidden=1
+             AND path IN (SELECT path FROM indexed_songs WHERE directory=?1)",
+            [archive_path],
+        ).map_err(|e| e.to_string())?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(songs)
 }
@@ -2211,10 +2353,285 @@ fn index_midi_folder(directory: &str, db: &Mutex<Connection>, shared: bool) -> R
 fn get_indexed_library(state: State<'_, AppState>) -> Result<IndexedLibrary, String> {
     let db = state.db.lock().map_err(|_| "Database lock poisoned".to_string())?;
     let directory: String = db.query_row("SELECT value FROM app_text_settings WHERE key='last_library_directory'", [], |row| row.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or_default();
-    let mut stmt = db.prepare("SELECT path,title,number FROM indexed_songs WHERE directory=?1 OR directory IN (SELECT value FROM app_text_settings WHERE key IN ('starter_library_directory','shared_midi_directory')) ORDER BY CASE WHEN number IS NULL THEN 1 ELSE 0 END, number, title COLLATE NOCASE").map_err(|e| e.to_string())?;
+    let mut stmt = db.prepare("SELECT path,title,number FROM library_song_catalog WHERE hidden=0 AND (directory=?1 OR directory IN (SELECT value FROM app_text_settings WHERE key IN ('starter_library_directory','shared_midi_directory','imported_midi_directory'))) ORDER BY CASE WHEN number IS NULL THEN 1 ELSE 0 END, number, title COLLATE NOCASE").map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![directory], |row| Ok(SongEntry { path: row.get(0)?, title: row.get(1)?, number: row.get(2)? })).map_err(|e| e.to_string())?;
     let mut songs = Vec::new(); for row in rows { songs.push(row.map_err(|e| e.to_string())?); }
-    Ok(IndexedLibrary { directory, songs })
+    let mut removed = db.prepare("SELECT path,title,number FROM library_song_catalog WHERE hidden=1").map_err(|e| e.to_string())?;
+    let removed_songs = removed.query_map([], |row| Ok(SongEntry { path: row.get(0)?, title: row.get(1)?, number: row.get(2)? }))
+        .map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(IndexedLibrary { directory, songs, removed_songs })
+}
+
+const LIBRARY_SONG_EDITS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS library_song_edits (
+        path TEXT PRIMARY KEY, title TEXT, hidden INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE VIEW IF NOT EXISTS library_song_catalog AS
+        SELECT s.directory, s.path, COALESCE(e.title, s.title) AS title, s.number,
+            COALESCE(e.hidden, 0) AS hidden
+        FROM indexed_songs s LEFT JOIN library_song_edits e ON e.path=s.path;
+";
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum LibrarySongAction {
+    Clone,
+    Rename { title: String },
+    Delete,
+}
+
+#[tauri::command]
+async fn manage_library_song(path: String, action: LibrarySongAction, app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let directory = app.path().app_data_dir().map_err(|e| e.to_string())?.join("imported-midi");
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = db.lock().map_err(|e| e.to_string())?;
+        edit_library_song(&mut db, &path, action, &directory)
+    }).await.map_err(|e| format!("Library worker failed: {e}"))?
+}
+
+fn edit_library_song(db: &mut Connection, path: &str, action: LibrarySongAction, directory: &Path) -> Result<String, String> {
+    let title: String = db.query_row(
+        "SELECT title FROM library_song_catalog WHERE path=?1 AND hidden=0",
+        [path], |row| row.get(0),
+    ).optional().map_err(|e| e.to_string())?.ok_or("The song is no longer in the library.")?;
+
+    match action {
+        LibrarySongAction::Rename { title } => {
+            let title = title.trim();
+            if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
+                return Err("Enter a song title between 1 and 200 characters.".into());
+            }
+            db.execute(
+                "INSERT INTO library_song_edits(path,title) VALUES(?1,?2)
+                 ON CONFLICT(path) DO UPDATE SET title=excluded.title",
+                params![path, title],
+            ).map_err(|e| e.to_string())?;
+            Ok(format!("Renamed to {title}."))
+        }
+        LibrarySongAction::Delete => {
+            db.execute(
+                "INSERT INTO library_song_edits(path,hidden) VALUES(?1,1)
+                 ON CONFLICT(path) DO UPDATE SET hidden=1",
+                [path],
+            ).map_err(|e| e.to_string())?;
+            Ok(format!("Removed {title} from the library."))
+        }
+        LibrarySongAction::Clone => {
+            let source = resolve_midi_path(path)?;
+            fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+            let destination = directory.join(format!("clone-{:032x}.mid", rand::random::<u128>()));
+            let tx = db.transaction().map_err(|e| e.to_string())?;
+            let new_title = format!("{title} (copy)");
+            tx.execute(
+                "INSERT INTO indexed_songs(directory,path,title) VALUES(?1,?2,?3)",
+                params![directory.to_string_lossy(), destination.to_string_lossy(), new_title],
+            ).map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO app_text_settings(key,value) VALUES('imported_midi_directory',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [directory.to_string_lossy()],
+            ).map_err(|e| e.to_string())?;
+            if let Err(error) = fs::copy(source, &destination).map_err(|e| e.to_string())
+                .and_then(|_| tx.commit().map_err(|e| e.to_string())) {
+                let _ = fs::remove_file(&destination);
+                return Err(error);
+            }
+            Ok(format!("Created {new_title}."))
+        }
+    }
+}
+
+#[test]
+fn library_edits_survive_rescans_and_starter_recovery_restores_only_starter_songs() {
+    let root = std::env::temp_dir().join(format!("gnsynth-library-edits-{:016x}", rand::random::<u64>()));
+    fs::create_dir(&root).unwrap();
+    let midi = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x04\0\xff\x2f\0";
+    let source = root.join("original.mid");
+    fs::write(&source, midi).unwrap();
+    let archive_path = root.join("starter.zip");
+    let mut archive = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+    archive.start_file("01 - Starter.mid", SimpleFileOptions::default()).unwrap();
+    archive.write_all(midi).unwrap();
+    archive.finish().unwrap();
+    let archive_path = archive_path.to_str().unwrap();
+    let starter_path = make_zip_song_path(archive_path, "01 - Starter.mid");
+    let database = Mutex::new(Connection::open_in_memory().unwrap());
+    {
+        let db = database.lock().unwrap();
+        db.execute_batch(
+            "CREATE TABLE indexed_songs (directory TEXT NOT NULL, path TEXT PRIMARY KEY, title TEXT NOT NULL, number TEXT);
+             CREATE TABLE app_text_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        ).unwrap();
+        db.execute_batch(LIBRARY_SONG_EDITS_SCHEMA).unwrap();
+    }
+    let folder = root.to_str().unwrap();
+    index_midi_folder(folder, &database, false).unwrap();
+    index_midi_zip(archive_path, &database, true, false).unwrap();
+    let copies = root.join("imported");
+    let source_path = source.to_str().unwrap();
+    {
+        let mut db = database.lock().unwrap();
+        edit_library_song(&mut db, source_path, LibrarySongAction::Rename { title: "New title".into() }, &copies).unwrap();
+        edit_library_song(&mut db, source_path, LibrarySongAction::Clone, &copies).unwrap();
+        let cloned_path: String = db.query_row(
+            "SELECT path FROM library_song_catalog WHERE title='New title (copy)'", [], |row| row.get(0),
+        ).unwrap();
+        assert_ne!(cloned_path, source_path);
+        assert_eq!(fs::read(cloned_path).unwrap(), midi);
+        edit_library_song(&mut db, source_path, LibrarySongAction::Delete, &copies).unwrap();
+        edit_library_song(&mut db, &starter_path, LibrarySongAction::Delete, &copies).unwrap();
+    }
+    index_midi_folder(folder, &database, false).unwrap();
+    index_midi_zip(archive_path, &database, true, false).unwrap();
+    let read_song = |path: &str| -> (String, bool) {
+        database.lock().unwrap().query_row(
+            "SELECT title,hidden FROM library_song_catalog WHERE path=?1", [path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap()
+    };
+    assert_eq!(read_song(source_path), ("New title".into(), true));
+    assert_eq!(read_song(&starter_path), ("01 - Starter".into(), true));
+    index_midi_zip(archive_path, &database, true, true).unwrap();
+    assert_eq!(read_song(&starter_path), ("01 - Starter".into(), false));
+    assert_eq!(read_song(source_path), ("New title".into(), true));
+    assert!(source.is_file());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[derive(Default, Serialize)]
+struct PlaylistMidiImport {
+    added: usize,
+    duplicates: usize,
+    skipped: usize,
+}
+
+#[tauri::command]
+async fn import_playlist_midi(
+    playlist_id: i64,
+    paths: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlaylistMidiImport, String> {
+    let directory = app.path().app_data_dir().map_err(|e| e.to_string())?.join("imported-midi");
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        import_playlist_midi_files(playlist_id, paths, &directory, &db)
+    }).await.map_err(|e| format!("MIDI import worker failed: {e}"))?
+}
+
+fn import_playlist_midi_files(
+    playlist_id: i64,
+    paths: Vec<String>,
+    directory: &Path,
+    db: &Mutex<Connection>,
+) -> Result<PlaylistMidiImport, String> {
+    let mut result = PlaylistMidiImport::default();
+    let mut db = db.lock().map_err(|_| "Database lock poisoned".to_string())?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM playlists WHERE id=?1)", [playlist_id], |row| row.get::<_, bool>(0))
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Err("Playlist was not found.".into());
+    }
+    let mut created_files = Vec::new();
+    let import = (|| -> Result<(), String> {
+        for path in &paths {
+            let path = Path::new(path);
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            if !extension.eq_ignore_ascii_case("mid") && !extension.eq_ignore_ascii_case("midi") {
+                result.skipped += 1;
+                continue;
+            }
+            let Ok(bytes) = fs::read(path) else {
+                result.skipped += 1;
+                continue;
+            };
+            if !matches!(Smf::parse(&bytes), Ok(midi) if !midi.tracks.is_empty()) {
+                result.skipped += 1;
+                continue;
+            }
+            let destination = directory.join(format!("{:x}.mid", Sha256::digest(&bytes)));
+            if !destination.is_file() {
+                fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+                let pending = destination.with_extension("part");
+                created_files.push(pending.clone());
+                fs::write(&pending, bytes).map_err(|e| e.to_string())?;
+                fs::rename(&pending, &destination).map_err(|e| e.to_string())?;
+                created_files.pop();
+                created_files.push(destination.clone());
+            }
+
+            let title = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("Untitled");
+            let number = title.split_once(" - ").map(|(number, _)| number)
+                .filter(|number| !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit()));
+            let song_path = destination.to_string_lossy();
+            tx.execute(
+                "INSERT INTO indexed_songs(directory,path,title,number) VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO NOTHING",
+                params![directory.to_string_lossy(), song_path, title, number],
+            ).map_err(|e| e.to_string())?;
+            tx.execute("UPDATE library_song_edits SET hidden=0 WHERE path=?1 AND hidden=1", [&song_path])
+                .map_err(|e| e.to_string())?;
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO playlist_songs(playlist_id, song_path) VALUES(?1,?2)",
+                params![playlist_id, song_path],
+            ).map_err(|e| e.to_string())?;
+            result.added += added;
+            result.duplicates += 1 - added;
+        }
+        if result.added + result.duplicates > 0 {
+            tx.execute(
+                "INSERT INTO app_text_settings(key,value) VALUES('imported_midi_directory',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![directory.to_string_lossy()],
+            ).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    })();
+    if let Err(error) = import {
+        for path in created_files {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    Ok(result)
+}
+
+#[test]
+fn playlist_midi_import_keeps_valid_files_and_reuses_library_copies() {
+    let root = std::env::temp_dir().join(format!("gnsynth-midi-import-{}", OsRng.next_u64()));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("12 - Example.MIDI");
+    let invalid = root.join("broken.mid");
+    let midi = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x04\0\xff\x2f\0";
+    fs::write(&source, midi).unwrap();
+    fs::write(&invalid, b"not a MIDI file").unwrap();
+    let directory = root.join("library");
+    let db = Mutex::new(Connection::open_in_memory().unwrap());
+    db.lock().unwrap().execute_batch(
+        "CREATE TABLE playlists (id INTEGER PRIMARY KEY);
+         CREATE TABLE playlist_songs (playlist_id INTEGER, song_path TEXT, UNIQUE(playlist_id, song_path));
+         CREATE TABLE indexed_songs (directory TEXT, path TEXT PRIMARY KEY, title TEXT, number TEXT);
+         CREATE TABLE app_text_settings (key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO playlists VALUES (1), (2);"
+    ).unwrap();
+    db.lock().unwrap().execute_batch(LIBRARY_SONG_EDITS_SCHEMA).unwrap();
+    let selected = || source.to_string_lossy().into_owned();
+    let result = import_playlist_midi_files(1, vec![selected(), invalid.to_string_lossy().into_owned()], &directory, &db).unwrap();
+    assert_eq!((result.added, result.duplicates, result.skipped), (1, 0, 1));
+    let retry = import_playlist_midi_files(1, vec![selected()], &directory, &db).unwrap();
+    assert_eq!((retry.added, retry.duplicates), (0, 1));
+    assert_eq!(import_playlist_midi_files(2, vec![selected()], &directory, &db).unwrap().added, 1);
+    let db = db.into_inner().unwrap();
+    let (path, title, number): (String, String, String) = db.query_row(
+        "SELECT path,title,number FROM indexed_songs WHERE directory=(SELECT value FROM app_text_settings WHERE key='imported_midi_directory')",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!((title.as_str(), number.as_str()), ("12 - Example", "12"));
+    fs::remove_file(source).unwrap();
+    assert_eq!(fs::read(path).unwrap(), midi);
+    assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tauri::command]
@@ -2501,6 +2918,28 @@ fn clear_song_settings(db: &Mutex<Connection>, song_key: &str) -> Result<(), Str
     tx.commit().map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn list_saved_song_paths(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let db = state.db.lock().map_err(|error| error.to_string())?;
+    saved_song_paths(&db)
+}
+
+fn saved_song_paths(db: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = db.prepare(
+        "SELECT song_key FROM mixer_profiles UNION SELECT song_key FROM song_soundfont_profiles
+         UNION SELECT song_key FROM song_percussion_profiles UNION SELECT song_key FROM song_playback_profiles
+         ORDER BY song_key"
+    ).map_err(|error| error.to_string())?;
+    let paths = stmt.query_map([], |row| row.get(0)).map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+    Ok(paths)
+}
+
+#[tauri::command]
+fn reset_saved_song(song_key: String, state: State<'_, AppState>) -> Result<(), String> {
+    clear_song_settings(&state.db, &song_key)
+}
+
 #[test]
 fn clearing_song_settings_leaves_other_songs_intact() {
     let db = Mutex::new(Connection::open_in_memory().unwrap());
@@ -2512,7 +2951,9 @@ fn clearing_song_settings_leaves_other_songs_intact() {
         )).unwrap();
     }
 
+    assert_eq!(saved_song_paths(&db.lock().unwrap()).unwrap(), ["current.mid", "other.mid"]);
     clear_song_settings(&db, "current.mid").unwrap();
+    assert_eq!(saved_song_paths(&db.lock().unwrap()).unwrap(), ["other.mid"]);
 
     for table in tables {
         let remaining: String = db.lock().unwrap().query_row(
@@ -2535,8 +2976,9 @@ fn get_mixer_profile(song_key: String, state: State<'_, AppState>) -> Result<Vec
         Some(value) => serde_json::from_str(&value).map_err(|e| format!("Could not read saved mixer profile: {}", e))?,
         None => {
             let timeline = state.lyrics.read().map_err(|_| "Lyrics lock poisoned".to_string())?;
-            let mut channels = default_channels();
-            if timeline.song_path == song_key {
+            let current_song = timeline.song_path == song_key;
+            let mut channels = default_channels(if current_song { timeline.voice_melody_channel } else { None });
+            if current_song {
                 for channel in &mut channels {
                     channel.reverb_depth = timeline.opening_reverb[channel.channel as usize];
                 }
@@ -2639,10 +3081,13 @@ fn apply_current_mixer(engine: &mut FluidSynthEngine, channels: &[MixerChannel],
 }
 
 fn apply_channel_values(engine: &mut FluidSynthEngine, channels: &[MixerChannel], force: &ForceMidiOut, bass: &[bool; 16]) -> Result<(), String> {
-    let any_solo = channels.iter().any(|c| c.solo);
+    let momentary_solo = engine.momentary_solo;
+    let any_solo = momentary_solo.is_some() || channels.iter().any(|c| c.solo);
     for channel in channels {
-        let effectively_muted = channel.muted || (any_solo && !channel.solo);
-        let monitor_solo_excluded = any_solo && !channel.solo;
+        let solo = momentary_solo.map_or(channel.solo, |held| held == channel.channel);
+        let monitor_solo_excluded = any_solo && !solo;
+        let effectively_muted = monitor_solo_excluded
+            || (channel.muted && momentary_solo != Some(channel.channel));
         // Main mute affects speakers only. Monitor Send is pre-mute, while Solo
         // continues to exclude non-soloed channels from both output buses.
         let index = channel.channel as usize;
@@ -2677,6 +3122,20 @@ fn apply_mixer(channels: Vec<MixerChannel>, state: State<'_, AppState>) -> Resul
     apply_current_mixer(engine, &channels, &state)?;
     *state.active_mixer.write().map_err(|err| err.to_string())? = channels;
     Ok("Mixer controls applied and locked as the active song profile.".into())
+}
+
+#[tauri::command]
+fn set_momentary_solo(channel: Option<u8>, state: State<'_, AppState>) -> Result<(), String> {
+    if channel.is_some_and(|channel| channel > 15) {
+        return Err("MIDI channel must be between 1 and 16.".into());
+    }
+    let mut slot = state.engine.lock().map_err(|err| err.to_string())?;
+    if let Some(engine) = slot.as_mut() {
+        let channels = state.active_mixer.read().map_err(|err| err.to_string())?;
+        engine.momentary_solo = channel;
+        apply_current_mixer(engine, &channels, &state)?;
+    }
+    Ok(())
 }
 
 
@@ -2775,6 +3234,12 @@ fn get_detected_percussion_channels(state: State<'_, AppState>) -> Result<Vec<bo
 fn get_detected_bass_channels(state: State<'_, AppState>) -> Result<[bool; 16], String> {
     let timeline = state.lyrics.read().map_err(|_| "Lyrics lock poisoned".to_string())?;
     Ok(timeline.bass_channels)
+}
+
+#[tauri::command]
+fn get_detected_voice_melody_channel(state: State<'_, AppState>) -> Result<Option<u8>, String> {
+    let timeline = state.lyrics.read().map_err(|_| "Lyrics lock poisoned".to_string())?;
+    Ok(timeline.voice_melody_channel)
 }
 
 #[tauri::command]
@@ -3350,7 +3815,7 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
     let valid=creds.and_then(|(salt,hash)|decode_hex_16(&salt).map(|s|derive_web_password(pw,&s)==hash)).unwrap_or(false);
     if valid{match create_web_session(&sessions){Ok(token)=>Response::from_string(json!({"ok":true,"token":token}).to_string()),Err(_)=>Response::from_string("{}").with_status_code(500)}}else{Response::from_string("{\"ok\":false,\"error\":\"Incorrect password\"}").with_status_code(401)}},
    ("GET","/api/library")=>{let token=request.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str().trim_start_matches("Bearer ").to_string()).unwrap_or_default();
-    if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{let data=db.lock().ok().and_then(|c|{let mut q=c.prepare("SELECT title,path,number FROM indexed_songs ORDER BY CASE WHEN number IS NULL THEN 1 ELSE 0 END, number, title COLLATE NOCASE").ok()?;let rows=q.query_map([],|r|Ok(json!({"title":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?,"number":r.get::<_,Option<String>>(2)?}))).ok()?;rows.collect::<Result<Vec<_>,_>>().ok()}).unwrap_or_default();Response::from_string(serde_json::to_string(&data).unwrap_or_else(|_|"[]".into())).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())}},
+    if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{let data=db.lock().ok().and_then(|c|{let mut q=c.prepare("SELECT title,path,number FROM library_song_catalog WHERE hidden=0 ORDER BY CASE WHEN number IS NULL THEN 1 ELSE 0 END, number, title COLLATE NOCASE").ok()?;let rows=q.query_map([],|r|Ok(json!({"title":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?,"number":r.get::<_,Option<String>>(2)?}))).ok()?;rows.collect::<Result<Vec<_>,_>>().ok()}).unwrap_or_default();Response::from_string(serde_json::to_string(&data).unwrap_or_else(|_|"[]".into())).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())}},
    ("GET","/api/recent-songs") => {
        let token = request.headers().iter().find(|header| header.field.equiv("Authorization"))
            .map(|header| header.value.as_str().trim_start_matches("Bearer ")).unwrap_or_default();
@@ -3366,7 +3831,7 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
        }
    },
    ("GET","/api/playlists")=>{let token=request.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str().trim_start_matches("Bearer ").to_string()).unwrap_or_default();
-    if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{let data=db.lock().ok().and_then(|c|{let mut q=c.prepare("SELECT id,name FROM playlists ORDER BY name").ok()?;let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).ok()?;let mut out=Vec::new();for row in rows{let(id,name)=row.ok()?;let mut sq=c.prepare("SELECT COALESCE(i.title,ps.song_path),ps.song_path FROM playlist_songs ps LEFT JOIN indexed_songs i ON i.path=ps.song_path WHERE ps.playlist_id=?1 ORDER BY ps.id").ok()?;let songs=sq.query_map(params![id],|r|Ok(json!({"title":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?}))).ok()?.collect::<Result<Vec<_>,_>>().ok()?;out.push(json!({"id":id,"name":name,"songs":songs}));}Some(out)}).unwrap_or_default();Response::from_string(serde_json::to_string(&data).unwrap_or_else(|_|"[]".into())).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())}},
+    if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{let data=db.lock().ok().and_then(|c|{let mut q=c.prepare("SELECT id,name FROM playlists ORDER BY name").ok()?;let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).ok()?;let mut out=Vec::new();for row in rows{let(id,name)=row.ok()?;let mut sq=c.prepare("SELECT COALESCE(i.title,ps.song_path),ps.song_path FROM playlist_songs ps LEFT JOIN library_song_catalog i ON i.path=ps.song_path WHERE ps.playlist_id=?1 ORDER BY ps.id").ok()?;let songs=sq.query_map(params![id],|r|Ok(json!({"title":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?}))).ok()?.collect::<Result<Vec<_>,_>>().ok()?;out.push(json!({"id":id,"name":name,"songs":songs}));}Some(out)}).unwrap_or_default();Response::from_string(serde_json::to_string(&data).unwrap_or_else(|_|"[]".into())).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())}},
    ("POST","/api/control")=>{
     let token=request.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str().trim_start_matches("Bearer ").to_string()).unwrap_or_default();
     if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{
@@ -3424,15 +3889,7 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
 }
 
 fn capture_profile_data(db: &Connection, name: String) -> Result<ProfileData, String> {
-    let mut key_stmt = db.prepare(
-        "SELECT song_key FROM (
-            SELECT song_key FROM mixer_profiles UNION SELECT song_key FROM song_soundfont_profiles
-            UNION SELECT song_key FROM song_percussion_profiles UNION SELECT song_key FROM song_playback_profiles
-        ) ORDER BY song_key"
-    ).map_err(|e| e.to_string())?;
-    let keys = key_stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-    drop(key_stmt);
+    let keys = saved_song_paths(db)?;
     let mut songs = Vec::with_capacity(keys.len());
     for key in keys {
         let mixer: Option<String> = db.query_row("SELECT channels_json FROM mixer_profiles WHERE song_key=?1", params![key], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
@@ -4014,8 +4471,9 @@ pub fn run() {
             let live = Arc::new(RwLock::new(LiveSnapshot::default()));
             let playing = Arc::new(AtomicBool::new(false));
             let active_play = Arc::new(Mutex::new(None));
+            db.execute_batch(LIBRARY_SONG_EDITS_SCHEMA)?;
             let db = Arc::new(Mutex::new(db));
-            let active_mixer = Arc::new(RwLock::new(default_channels()));
+            let active_mixer = Arc::new(RwLock::new(default_channels(None)));
             let tempo_override: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(None));
 
             // Keep live lyric state updated independently of the LAN clients.
@@ -4095,18 +4553,19 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             list_audio_output_devices, audio_render_progress, list_midi_output_devices, get_force_midi_out, set_force_midi_out, get_wifi_midi_settings, set_wifi_midi_settings, parse_wifi_midi_qr,
-            get_virtual_midi_enabled, set_virtual_midi_enabled, send_virtual_midi_test, send_wifi_midi_test, get_midi_output_timing, set_midi_output_timing_trim, get_midi_output_level, set_midi_output_level,
+            get_virtual_midi_enabled, set_virtual_midi_enabled, send_virtual_midi_test, send_wifi_midi_test, get_midi_output_timing, set_midi_output_timing_trim, get_midi_output_level, set_midi_output_level, set_momentary_solo,
             engine_initialize, reset_audio_engine, analyze_midi_chords, set_audio_output_devices, get_master_volume, set_master_volume, get_output_gain_db, set_output_gain_db, get_output_delays, set_output_delays, play_output_sync_test, get_peak_meters, get_mixer_indicators,
             set_monitor_mode_enabled, set_output_bus_volumes, set_monitor_metronome, schedule_monitor_metronome, cancel_monitor_metronome,
             load_soundfont, load_midi, detect_midi_key, play_midi, stop_midi, panic_midi, list_played_songs, list_recent_songs,
             engine_status, get_mixer_profile, save_mixer_profile, apply_mixer, export_all_song_states_file, import_all_song_states_file, export_playlists_file, import_playlists_file,
             get_live_lyrics, get_midi_durations, start_lan_server, set_lan_font, generate_lan_qr, change_web_password, list_soundfonts, list_common_soundfont_programs, set_midi_tempo, set_channel_instrument_override,
             list_profiles, create_profile, rename_profile, delete_profile, switch_profile, export_profile_file, import_profile_file,
-            seek_midi, set_midi_transpose, scan_midi_library, scan_shared_midi_library, scan_midi_zip, is_backend_ready, index_starter_library, get_indexed_library,
+            seek_midi, set_midi_transpose, scan_midi_library, scan_shared_midi_library, scan_midi_zip, is_backend_ready, index_starter_library, get_indexed_library, manage_library_song,
             get_song_soundfont_profile, save_song_soundfont_profile, apply_song_soundfont_profile, get_percussion_soundfont, set_percussion_soundfont,
-            get_detected_percussion_channels, get_detected_bass_channels, get_song_percussion_modes, save_song_percussion_modes, apply_song_percussion_modes,
-            assign_missing_song_soundfonts, reset_all_song_soundfont_profiles, set_soundfont_priority, set_soundfont_enabled, delete_soundfont, create_playlist, rename_playlist, delete_playlist, add_song_to_playlist, list_playlists, get_playlist_songs,
-            remove_song_from_playlist, reorder_playlist_songs, move_song_between_playlists, get_song_playback_profile, save_song_playback_profile
+            get_detected_percussion_channels, get_detected_bass_channels, get_detected_voice_melody_channel, get_song_percussion_modes, save_song_percussion_modes, apply_song_percussion_modes,
+            assign_missing_song_soundfonts, reset_all_song_soundfont_profiles, set_soundfont_priority, set_soundfont_enabled, delete_soundfont, create_playlist, rename_playlist, delete_playlist, add_song_to_playlist, import_playlist_midi, list_playlists, get_playlist_songs,
+            remove_song_from_playlist, reorder_playlist_songs, move_song_between_playlists, get_song_playback_profile, save_song_playback_profile,
+            list_saved_song_paths, reset_saved_song
         ])
         .build(tauri::generate_context!())
         .expect("error while building Pixel Synth")

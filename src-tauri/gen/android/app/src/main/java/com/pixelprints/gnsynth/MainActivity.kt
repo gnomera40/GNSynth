@@ -28,10 +28,12 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
+import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
@@ -100,6 +102,8 @@ class MainActivity : TauriActivity() {
   private var pendingSoundFontCallback: String? = null
   private var pendingStorageCallback: String? = null
   private var pendingSharedMidiImport: String? = null
+  private var pendingPlaylistMidiImport = false
+  private val playlistMidiStaging = AtomicReference<File?>(null)
   private val storageSettingsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
     finishStorageRequest()
   }
@@ -108,6 +112,7 @@ class MainActivity : TauriActivity() {
   }
   private val sharedMidiPicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
     val callbackId = pendingSharedMidiImport ?: return@registerForActivityResult
+    val forPlaylist = pendingPlaylistMidiImport
     pendingSharedMidiImport = null
     if (uris.isEmpty()) {
       sendPickerResult(callbackId, null, null)
@@ -116,7 +121,8 @@ class MainActivity : TauriActivity() {
     sendPickerImportStarted(callbackId)
     pickerExecutor.execute {
       try {
-        sendPickerResult(callbackId, importSharedMidiFiles(uris), null)
+        val result = if (forPlaylist) stagePlaylistMidiFiles(uris) else importSharedMidiFiles(uris)
+        sendPickerResult(callbackId, result, null)
       } catch (error: Exception) {
         sendPickerResult(callbackId, null, error.message ?: "Could not import MIDI files.")
       }
@@ -313,9 +319,22 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
-    fun pickSharedMidiFiles(callbackId: String) {
+    fun pickSharedMidiFiles(callbackId: String) = launchMidiFilePicker(callbackId, false)
+
+    @JavascriptInterface
+    fun pickPlaylistMidiFiles(callbackId: String) = launchMidiFilePicker(callbackId, true)
+
+    @JavascriptInterface
+    fun releasePlaylistMidiFiles() {
+      playlistMidiStaging.getAndSet(null)?.let { directory ->
+        pickerExecutor.execute { directory.deleteRecursively() }
+      }
+    }
+
+    private fun launchMidiFilePicker(callbackId: String, forPlaylist: Boolean) {
       runOnUiThread {
         pendingSharedMidiImport = callbackId
+        pendingPlaylistMidiImport = forPlaylist
         try {
           sharedMidiPicker.launch(arrayOf("*/*"))
         } catch (error: Exception) {
@@ -509,6 +528,29 @@ class MainActivity : TauriActivity() {
     return directory.absolutePath
   }
 
+  private fun stagePlaylistMidiFiles(uris: List<Uri>): String {
+    val directory = File(cacheDir, "playlist-midi-${UUID.randomUUID()}")
+    if (!directory.mkdir()) throw IOException("Could not prepare MIDI import.")
+    val paths = JSONArray()
+    try {
+      for ((index, uri) in uris.withIndex()) {
+        val name = queryDisplayName(uri)?.substringAfterLast('/')?.substringAfterLast('\\') ?: continue
+        if (name.substringAfterLast('.', "").lowercase() !in setOf("mid", "midi")) continue
+        val entryDirectory = File(directory, index.toString())
+        if (!entryDirectory.mkdir()) throw IOException("Could not stage $name.")
+        val file = File(entryDirectory, name)
+        val input = contentResolver.openInputStream(uri) ?: throw IOException("Could not open $name.")
+        input.use { source -> file.outputStream().use { source.copyTo(it) } }
+        paths.put(file.absolutePath)
+      }
+      playlistMidiStaging.getAndSet(directory)?.deleteRecursively()
+      return JSONObject().put("paths", paths).put("skipped", uris.size - paths.length()).toString()
+    } catch (error: Exception) {
+      directory.deleteRecursively()
+      throw error
+    }
+  }
+
   private fun copyMidiFolder(treeUri: Uri): String {
     val documentId = DocumentsContract.getTreeDocumentId(treeUri)
     val folderLabel = documentId.substringAfterLast(':').substringAfterLast('/')
@@ -590,7 +632,6 @@ class MainActivity : TauriActivity() {
   private fun downloadStarterArchive(cancelled: AtomicBoolean): File? = synchronized(MainActivity::class.java) {
     if (cancelled.get()) return@synchronized null
     val archive = starterLibraryFile()
-    if (archive.isFile) return@synchronized archive
     val directory = archive.parentFile ?: throw IOException("Starter library folder is unavailable.")
     if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
       throw IOException("Could not create the starter library folder.")
@@ -636,7 +677,7 @@ class MainActivity : TauriActivity() {
       if (total != expectedBytes || hash != expectedHash) {
         throw IOException("The starter library download could not be verified. Try again.")
       }
-      if (!pending.renameTo(archive)) throw IOException("Could not save the starter library.")
+      android.system.Os.rename(pending.absolutePath, archive.absolutePath)
       archive
     } finally {
       connection.disconnect()
