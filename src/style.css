@@ -1408,8 +1408,10 @@ button:focus-visible, [role="button"]:focus-visible,
   text-align: start;
   cursor: pointer;
 }
-.lyrics-suggestion-toggle:hover,
-.lyrics-suggestions-navigation button:hover { background: var(--hover); }
+@media (hover: hover) {
+  .lyrics-suggestion-toggle:hover .lyrics-suggestion-chevron { color: var(--accent); }
+  .lyrics-suggestions-navigation button:hover { color: var(--text); }
+}
 .lyrics-suggestion-icon {
   display: grid;
   flex: none;
@@ -1484,9 +1486,9 @@ button:focus-visible, [role="button"]:focus-visible,
 .lyrics-suggestion-actions button:hover { border-color: var(--accent); }
 .lyrics-suggestion-actions button:disabled { opacity: .45; cursor: default; }
 .lyrics-suggestion-actions .lyrics-suggestion-play {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent, #201408);
+  border-color: var(--orange-fill);
+  background: var(--orange-fill);
+  color: var(--on-orange-fill);
 }
 .preferences-content .audio-device-note { margin:12px 0; line-height:1.6; }
 .preferences-content .audio-device-error { margin-top:12px; }
