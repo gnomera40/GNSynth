@@ -557,7 +557,9 @@ fn legacy_mixer_override() -> bool { true }
 fn default_channels(voice_melody_channel: Option<u8>) -> Vec<MixerChannel> {
     let muted_channel = voice_melody_channel.unwrap_or(0);
     (0..16).map(|channel| MixerChannel {
-        channel, volume: 100, pan: 64, volume_override: false, pan_override: false, reverb_depth: 0, monitor_send: if channel == 1 || channel == 9 { 100 } else { 0 }, external_midi_output: None, eq: [0; 3], muted: channel == muted_channel, solo: false,
+        channel, volume: 100, pan: 64, volume_override: false, pan_override: false, reverb_depth: 0,
+        monitor_send: if voice_melody_channel == Some(channel) { 10 } else { 40 },
+        external_midi_output: None, eq: [0; 3], muted: channel == muted_channel, solo: false,
     }).collect()
 }
 
@@ -1096,6 +1098,32 @@ struct LiveSnapshot {
     next_highlight_seconds: Option<f64>,
     next_highlight_kind: Option<String>,
     channel_instruments: Vec<String>,
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_PIP_LYRICS: std::sync::OnceLock<(Arc<RwLock<LiveSnapshot>>, Arc<AtomicBool>)> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_pixelprints_gnsynth_MainActivity_readFloatingLyrics(
+    env: jni::JNIEnv<'_>,
+    _activity: jni::objects::JObject<'_>,
+) -> jni::sys::jstring {
+    let Some((snapshot, playing)) = ANDROID_PIP_LYRICS.get() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(snapshot) = snapshot.read() else {
+        return std::ptr::null_mut();
+    };
+    let lyrics = json!({
+        "playing": snapshot.lyrics_available && snapshot.playing && playing.load(Ordering::Relaxed),
+        "current": snapshot.current_line,
+        "upcoming": snapshot.next_line,
+        "highlightedWord": snapshot.current_word_index,
+    }).to_string();
+    drop(snapshot);
+    env.new_string(lyrics).map_or(std::ptr::null_mut(), |text| text.into_raw())
 }
 
 const GM_PROGRAMS: [&str; 128] = [
@@ -2048,16 +2076,25 @@ fn get_peak_meters(state: State<'_, AppState>) -> Result<Vec<f32>, String> {
 }
 
 #[tauri::command]
-fn get_mixer_indicators(channel: Option<u8>, state: State<'_, AppState>) -> Result<([f32; 16], [bool; 16], [bool; 16], [f32; 16], Option<[u8; 2]>), String> {
+fn get_mixer_indicators(
+    channel: Option<u8>,
+    all_channels: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<([f32; 16], [bool; 16], [bool; 16], [f32; 16], Option<[u8; 2]>, Option<[[u8; 2]; 16]>), String> {
     let slot = state.engine.lock().map_err(|err| err.to_string())?;
     let engine = slot.as_ref().ok_or("Initialize the audio engine first")?;
     let (routed, active) = engine.midi_output_indicators();
     let (main, monitor) = engine.output_peak_meters_db();
-    let mix = if let Some(channel) = channel.filter(|&channel| channel < 16) {
+    let channel = channel.filter(|&channel| channel < 16);
+    let read_all = all_channels.unwrap_or(false);
+    let (mix, bank) = if read_all || channel.is_some() {
         let timeline = state.lyrics.read().map_err(|err| err.to_string())?;
-        Some(timeline.midi_mix.midi_values(channel as usize, engine.current_tick()))
-    } else { None };
-    Ok((main, routed, active, monitor, mix))
+        let tick = engine.current_tick();
+        let mix = channel.map(|channel| timeline.midi_mix.midi_values(channel as usize, tick));
+        let bank = read_all.then(|| std::array::from_fn(|channel| timeline.midi_mix.midi_values(channel, tick)));
+        (mix, bank)
+    } else { (None, None) };
+    Ok((main, routed, active, monitor, mix, bank))
 }
 
 #[tauri::command]
@@ -3121,6 +3158,9 @@ fn get_mixer_profile(song_key: String, state: State<'_, AppState>) -> Result<Vec
                     channel.volume = opening.volume.unwrap_or(channel.volume);
                     channel.pan = opening.pan.unwrap_or(channel.pan);
                     channel.reverb_depth = opening.reverb_depth;
+                    if timeline.bass_channels[index] || timeline.percussion_channels[index] {
+                        channel.monitor_send = 100;
+                    }
                     if timeline.bass_channels[index] {
                         channel.eq[0] = 4;
                     }
@@ -4616,6 +4656,8 @@ pub fn run() {
             let lyrics = Arc::new(RwLock::new(LyricTimeline::default()));
             let live = Arc::new(RwLock::new(LiveSnapshot::default()));
             let playing = Arc::new(AtomicBool::new(false));
+            #[cfg(target_os = "android")]
+            let _ = ANDROID_PIP_LYRICS.set((Arc::clone(&live), Arc::clone(&playing)));
             let active_play = Arc::new(Mutex::new(None));
             db.execute_batch(LIBRARY_SONG_EDITS_SCHEMA)?;
             db.execute_batch(song_suggestions::SCHEMA)?;

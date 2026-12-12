@@ -29,6 +29,7 @@ require(alphaRegion == "US" || alphaRegion == "EU") {
 android {
     compileSdk = 37
     namespace = "com.pixelprints.gnsynth"
+    sourceSets.getByName("main").assets.srcDir("../../../../public/fonts")
     // Use the same NDK for packaging and stripping as the Tauri native build.
     providers.environmentVariable("NDK_HOME").orNull?.let { directory ->
         val metadata = file("$directory/source.properties")

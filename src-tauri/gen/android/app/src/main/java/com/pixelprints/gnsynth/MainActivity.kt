@@ -2,11 +2,21 @@ package com.pixelprints.gnsynth
 
 import android.content.Intent
 import android.app.AlertDialog
+import android.app.PictureInPictureParams
+import android.app.PictureInPictureUiState
 import android.database.Cursor
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.text.SpannableString
+import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.net.Uri
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -14,6 +24,14 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import android.view.Display
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.util.Rational
+import android.util.TypedValue
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,15 +47,49 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
+  private var refreshRateMode = "low"
+
+  @Suppress("DEPRECATION")
+  private fun activeDisplay(): Display =
+    if (Build.VERSION.SDK_INT >= 30) display ?: windowManager.defaultDisplay else windowManager.defaultDisplay
+
+  private fun refreshModes(): List<Display.Mode> {
+    val screen = activeDisplay()
+    val current = screen.mode
+    return screen.supportedModes.filter {
+      it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
+    }.ifEmpty { listOf(current) }
+  }
+
+  private fun applyRefreshRate() {
+    val modes = refreshModes()
+    val high = modes.maxOf { it.refreshRate }
+    val target = if (refreshRateMode == "high" && high.roundToInt() > 60) high else 60f
+    val attributes = window.attributes
+    if (Build.VERSION.SDK_INT >= 34) {
+      attributes.preferredDisplayModeId = 0
+      attributes.preferredRefreshRate = target
+    } else {
+      val nearest = modes.minBy { abs(it.refreshRate - target) }
+      attributes.preferredDisplayModeId = nearest.modeId
+      attributes.preferredRefreshRate = 0f
+    }
+    window.attributes = attributes
+  }
+
   private val appUpdateExecutor = Executors.newSingleThreadExecutor()
+  private val appUpdateDownload = AtomicReference<Pair<String, AndroidAppUpdate.Download>?>(null)
   private var pendingAppUpdate: Pair<String, File>? = null
   private val appUpdateSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
     val (callbackId, apk) = pendingAppUpdate ?: return@registerForActivityResult
@@ -155,6 +207,156 @@ class MainActivity : TauriActivity() {
   private val starterLibraryExecutor = Executors.newSingleThreadExecutor()
   private val starterLibraryDownload = AtomicReference<AtomicBoolean?>()
   private val displayPreferences by lazy { getSharedPreferences("display", Context.MODE_PRIVATE) }
+  private val supportsLyricsPip by lazy {
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+      packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+  }
+  private var playingTimedLyrics = false
+  private var lyricsPipArmed = false
+  private var pipLyricPanel: LinearLayout? = null
+  private var pipCurrentLyric = ""
+  private var pipUpcomingLyric = ""
+  private var pipHighlightedWord = -1
+  private var pipFont = "Inter"
+  private var pipSurfaceColor = Color.rgb(25, 29, 35)
+  private var pipTextColor = Color.rgb(240, 243, 246)
+  private var pipMutedColor = Color.rgb(170, 182, 196)
+  private var pipAccentColor = Color.rgb(255, 173, 100)
+  private var lastPipLyrics: String? = null
+  private val pipHandler = Handler(Looper.getMainLooper())
+  private val pipLyricUpdates = object : Runnable {
+    override fun run() {
+      refreshPipLyrics()
+      pipHandler.postDelayed(this, if (lyricsPipArmed || isInPictureInPictureMode) 50L else 120L)
+    }
+  }
+
+  private external fun readFloatingLyrics(): String?
+
+  private fun refreshPipLyrics() {
+    val next = readFloatingLyrics() ?: return
+    if (next == lastPipLyrics) return
+    lastPipLyrics = next
+    val snapshot = JSONObject(next)
+    playingTimedLyrics = snapshot.getBoolean("playing")
+    pipCurrentLyric = snapshot.getString("current")
+    pipUpcomingLyric = snapshot.getString("upcoming")
+    pipHighlightedWord = snapshot.optInt("highlightedWord", -1)
+    if (pipLyricPanel?.visibility == View.VISIBLE) renderPipLyrics()
+    updateLyricsPipEligibility()
+  }
+
+  private fun lyricsPipEnabled(): Boolean =
+    supportsLyricsPip && displayPreferences.getBoolean("floatingLyrics", true)
+
+  private fun updateLyricsPipEligibility() {
+    val armed = lyricsPipEnabled() && playingTimedLyrics
+    if (armed == lyricsPipArmed) return
+    lyricsPipArmed = armed
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      setPictureInPictureParams(
+        PictureInPictureParams.Builder()
+          .setAspectRatio(Rational(2, 1))
+          .setAutoEnterEnabled(armed)
+          .setSeamlessResizeEnabled(false)
+          .build()
+      )
+    }
+  }
+
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    if (supportsLyricsPip) refreshPipLyrics()
+    if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+      lyricsPipArmed && !isInPictureInPictureMode && !isFinishing
+    ) {
+      enterPictureInPictureMode(
+        PictureInPictureParams.Builder().setAspectRatio(Rational(2, 1)).build()
+      )
+    }
+  }
+
+  override fun onPictureInPictureUiStateChanged(pipState: PictureInPictureUiState) {
+    super.onPictureInPictureUiStateChanged(pipState)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && pipState.isTransitioningToPip) {
+      showPipLyrics(true)
+    }
+  }
+
+  override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    showPipLyrics(isInPictureInPictureMode)
+  }
+
+  private fun showPipLyrics(show: Boolean) {
+    if (show) {
+      val panel = pipLyricPanel ?: LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        val inset = (8 * resources.displayMetrics.density).roundToInt()
+        val lyricGap = (4 * resources.displayMetrics.density).roundToInt()
+        setPadding(inset, inset, inset, inset)
+        for (current in listOf(true, false)) {
+          addView(TextView(this@MainActivity).apply {
+            gravity = Gravity.CENTER_HORIZONTAL or (if (current) Gravity.BOTTOM else Gravity.TOP)
+            includeFontPadding = false
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setAutoSizeTextTypeUniformWithConfiguration(
+              10, if (current) 28 else 20, 1, TypedValue.COMPLEX_UNIT_SP
+            )
+          }, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+            if (!current) topMargin = lyricGap
+          })
+        }
+        addContentView(this, FrameLayout.LayoutParams(-1, -1))
+        pipLyricPanel = this
+      }
+      applyPipAppearance(panel)
+      renderPipLyrics()
+      panel.visibility = View.VISIBLE
+    } else {
+      pipLyricPanel?.visibility = View.GONE
+    }
+  }
+
+  private fun applyPipAppearance(panel: LinearLayout) {
+    val fontAsset = when (pipFont) {
+      "Roboto Condensed" -> "roboto-condensed.ttf"
+      "Nunito" -> "nunito.ttf"
+      "Lora" -> "lora.ttf"
+      "IBM Plex Mono" -> "ibmplexmono.ttf"
+      else -> null
+    }
+    val family = when (pipFont) {
+      "Serif", "Times New Roman" -> Typeface.SERIF
+      "Monospace" -> Typeface.MONOSPACE
+      else -> Typeface.SANS_SERIF
+    }
+    val font = fontAsset?.let { Typeface.createFromAsset(assets, it) } ?: family
+    panel.setBackgroundColor(pipSurfaceColor)
+    (panel.getChildAt(0) as TextView).apply {
+      setTextColor(pipTextColor)
+      setTypeface(font, Typeface.BOLD)
+    }
+    (panel.getChildAt(1) as TextView).apply {
+      setTextColor(pipMutedColor)
+      setTypeface(font, Typeface.NORMAL)
+    }
+  }
+
+  private fun renderPipLyrics() {
+    val panel = pipLyricPanel ?: return
+    val current = pipCurrentLyric.uppercase(Locale.ROOT)
+    val text = SpannableString(current)
+    if (pipHighlightedWord >= 0) {
+      Regex("\\S+").findAll(current).elementAtOrNull(pipHighlightedWord)?.range?.let { word ->
+        text.setSpan(ForegroundColorSpan(pipAccentColor), word.first, word.last + 1, 0)
+      }
+    }
+    (panel.getChildAt(0) as TextView).text = text
+    (panel.getChildAt(1) as TextView).text = pipUpcomingLyric.uppercase(Locale.ROOT)
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -266,12 +468,26 @@ class MainActivity : TauriActivity() {
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
-    if (hasFocus) applySystemBarVisibility()
+    if (hasFocus) {
+      if (!isInPictureInPictureMode) showPipLyrics(false)
+      applySystemBarVisibility()
+    }
   }
 
   override fun onResume() {
     super.onResume()
     applySystemBarVisibility()
+    applyRefreshRate()
+  }
+
+  override fun onStart() {
+    super.onStart()
+    if (supportsLyricsPip) pipLyricUpdates.run()
+  }
+
+  override fun onStop() {
+    pipHandler.removeCallbacks(pipLyricUpdates)
+    super.onStop()
   }
 
   override fun onWebViewCreate(webView: WebView) {
@@ -288,15 +504,81 @@ class MainActivity : TauriActivity() {
 
   inner class AndroidPickerBridge {
     @JavascriptInterface
+    fun supportsFloatingLyrics(): Boolean = supportsLyricsPip
+
+    @JavascriptInterface
+    fun isFloatingLyricsEnabled(): Boolean = lyricsPipEnabled()
+
+    @JavascriptInterface
+    fun setFloatingLyricsEnabled(enabled: Boolean) {
+      displayPreferences.edit().putBoolean("floatingLyrics", enabled).apply()
+      runOnUiThread { updateLyricsPipEligibility() }
+    }
+
+    @JavascriptInterface
+    fun setFloatingLyricsAppearance(font: String, surface: String, text: String, muted: String, accent: String) {
+      val colors = runCatching { listOf(surface, text, muted, accent).map(Color::parseColor) }.getOrNull() ?: return
+      runOnUiThread {
+        pipFont = font
+        pipSurfaceColor = colors[0]
+        pipTextColor = colors[1]
+        pipMutedColor = colors[2]
+        pipAccentColor = colors[3]
+        pipLyricPanel?.let { applyPipAppearance(it) }
+        renderPipLyrics()
+      }
+    }
+
+    @JavascriptInterface
+    fun getMaxRefreshRate(): Int = refreshModes().maxOf { it.refreshRate }.roundToInt()
+
+    @JavascriptInterface
+    fun setRefreshRateMode(mode: String) {
+      if (mode != "low" && mode != "high") return
+      runOnUiThread {
+        refreshRateMode = mode
+        applyRefreshRate()
+      }
+    }
+
+    @JavascriptInterface
     fun installUpdate(callbackId: String, tag: String, assetId: Long, size: Long, digest: String) {
+      val task = AndroidAppUpdate.Download()
+      val request = callbackId to task
+      if (!appUpdateDownload.compareAndSet(null, request)) {
+        sendPickerResult(callbackId, null, "An update download is already in progress.")
+        return
+      }
       appUpdateExecutor.execute {
-        try {
-          val apk = AndroidAppUpdate.prepare(applicationContext, tag, assetId, size, digest)
-          runOnUiThread { promptAppUpdate(callbackId, apk, tag.removePrefix("v")) }
-        } catch (error: Exception) {
-          sendPickerResult(callbackId, null, error.message ?: "Could not prepare the APK.")
+        val result = runCatching {
+          AndroidAppUpdate.prepare(applicationContext, tag, assetId, size, digest, task) { bytes ->
+            val id = JSONObject.quote(callbackId)
+            runOnUiThread {
+              if (appUpdateDownload.get() === request && !task.isCancelled) {
+                pickerWebView?.evaluateJavascript("window.__gnsynthUpdateProgress?.($id,$bytes,$size)", null)
+              }
+            }
+          }
+        }
+        runOnUiThread {
+          appUpdateDownload.compareAndSet(request, null)
+          val id = JSONObject.quote(callbackId)
+          pickerWebView?.evaluateJavascript("window.__gnsynthUpdateDownloadFinished?.($id)", null)
+          when {
+            task.isCancelled -> sendPickerResult(callbackId, "cancelled", null)
+            result.isFailure -> sendPickerResult(callbackId, null, result.exceptionOrNull()?.message ?: "Could not prepare the APK.")
+            else -> promptAppUpdate(callbackId, result.getOrThrow(), tag.removePrefix("v"))
+          }
         }
       }
+    }
+
+    @JavascriptInterface
+    fun cancelAppUpdate(callbackId: String): Boolean {
+      val (id, task) = appUpdateDownload.get() ?: return false
+      if (id != callbackId) return false
+      task.cancel()
+      return true
     }
 
     @JavascriptInterface
@@ -766,6 +1048,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    appUpdateDownload.get()?.second?.cancel()
     appUpdateExecutor.shutdown()
     starterLibraryDownload.get()?.set(true)
     starterLibraryExecutor.shutdown()

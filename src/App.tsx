@@ -11,6 +11,20 @@ import { chooseGreeting } from "./greetings";
 
 const appUserNameKey = "pixel-synth-user-name";
 const maxUserNameLength = 60;
+const navigationSectionOrder = ["mixer", "library", "queue", "playlist", "controls"] as const;
+type NavigationSection = typeof navigationSectionOrder[number];
+type SectionSwipe = {
+  section: "mixer" | "library" | "queue" | "playlist";
+  axis: "x" | "y";
+  direction: 1 | -1;
+  opening: boolean;
+};
+type SectionTouch = {
+  x: number;
+  y: number;
+  id: number;
+  candidates: SectionSwipe[];
+};
 
 function readUserName() {
   return (localStorage.getItem(appUserNameKey) ?? "").trim().slice(0, maxUserNameLength);
@@ -55,9 +69,10 @@ function useTitleOverflow<ElementType extends HTMLElement>(title: string, mediaQ
   return { containerRef, textRef, overflows };
 }
 
-const PlaylistSongTitle = memo(function PlaylistSongTitle({ title, expanded }: { title: string; expanded: boolean }) {
+const PlaylistSongTitle = memo(function PlaylistSongTitle({ title, expanded, onToggle }: { title: string; expanded: boolean; onToggle: () => void }) {
   const { containerRef, textRef, overflows } = useTitleOverflow<HTMLButtonElement>(title, "(max-width: 700px)");
-  return <button ref={containerRef} type="button" className="playlist-track-title" title={title} aria-expanded={expanded}>
+  return <button ref={containerRef} type="button" className="playlist-track-title" title={title} aria-expanded={expanded}
+    onClick={event => { event.stopPropagation(); onToggle(); }}>
     <span className={`playlist-track-marquee${overflows ? " is-long" : ""}`}>
       <span><span ref={textRef}>{title}</span></span>
       {overflows && <span aria-hidden="true">{title}</span>}
@@ -85,6 +100,15 @@ const MarqueeLabel = memo(function MarqueeLabel({ text }: { text: string }) {
   </span>;
 });
 
+const LyricWords = memo(function LyricWords({ line, activeWord }: { line: string; activeWord: number | null }) {
+  let wordIndex = 0;
+  return <>{line.split(/(\s+)/).map((token, index) => {
+    if (!token.trim()) return <span key={`space-${index}`}>{token}</span>;
+    const word = wordIndex++;
+    return <span key={`word-${word}`} className={word === activeWord ? "word-highlight" : undefined}>{token}</span>;
+  })}</>;
+});
+
 type GuardedRangeProps = Omit<ComponentPropsWithoutRef<"input">, "type" | "value" | "onChange"> & {
   value: number;
   onValueChange: (value: number) => void;
@@ -96,6 +120,12 @@ function GuardedRange({ value, onValueChange, className, ...props }: GuardedRang
   const min = Number(props.min ?? 0);
   const max = Number(props.max ?? 100);
   const step = Number(props.step ?? 1);
+
+  useEffect(() => {
+    if (!props.disabled) return;
+    gesture.current = null;
+    setPreview(null);
+  }, [props.disabled]);
 
   function pointerValue(event: ReactPointerEvent<HTMLInputElement>, drag: NonNullable<typeof gesture.current>) {
     const position = drag.vertical ? -event.clientY : event.clientX;
@@ -131,7 +161,7 @@ function GuardedRange({ value, onValueChange, className, ...props }: GuardedRang
     if (drag?.id !== event.pointerId) return;
     gesture.current = null;
     setPreview(null);
-    if (event.type === "pointerup") onValueChange(pointerValue(event, drag));
+    if (event.type === "pointerup" && !props.disabled) onValueChange(pointerValue(event, drag));
   }
 
   return <input
@@ -152,12 +182,7 @@ function GuardedRange({ value, onValueChange, className, ...props }: GuardedRang
   />;
 }
 
-function MetronomeControl({ enabled, disabled, onToggle, onOpenSettings }: {
-  enabled: boolean;
-  disabled: boolean;
-  onToggle: () => void;
-  onOpenSettings: () => void;
-}) {
+function useHoldButton(onTap: () => void, onHold: () => void): ComponentPropsWithoutRef<"button"> {
   const timer = useRef<number | undefined>(undefined);
   const origin = useRef<{ x: number; y: number } | null>(null);
   const held = useRef(false);
@@ -169,43 +194,69 @@ function MetronomeControl({ enabled, disabled, onToggle, onOpenSettings }: {
 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
+  return {
+    onPointerDown: event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      held.current = false;
+      origin.current = { x: event.clientX, y: event.clientY };
+      event.currentTarget.setPointerCapture(event.pointerId);
+      timer.current = window.setTimeout(() => {
+        held.current = true;
+        onHold();
+      }, 500);
+    },
+    onPointerMove: event => {
+      const start = origin.current;
+      if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10) cancelHold();
+    },
+    onPointerUp: cancelHold,
+    onPointerCancel: cancelHold,
+    onLostPointerCapture: cancelHold,
+    onContextMenu: event => {
+      event.preventDefault();
+      cancelHold();
+      held.current = true;
+      onHold();
+    },
+    onKeyDown: event => {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        onHold();
+      } else if (event.key === "Enter" || event.key === " ") {
+        held.current = false;
+      }
+    },
+    onClick: () => {
+      if (!held.current) onTap();
+      held.current = false;
+    },
+  };
+}
+
+function SongLibraryTrigger({ expanded, onToggle, onOpenHistory }: {
+  expanded: boolean;
+  onToggle: () => void;
+  onOpenHistory: () => void;
+}) {
+  const holdButton = useHoldButton(onToggle, onOpenHistory);
+  return <button type="button" className="song-library-trigger" aria-label="Song Library"
+    title="Song Library ? Hold for Played Songs" aria-description="Hold or press Down Arrow for Played Songs"
+    aria-expanded={expanded} {...holdButton}><Icon name="music" /><span className="desktop-library-label">Library</span></button>;
+}
+
+function MetronomeControl({ enabled, disabled, onToggle, onOpenSettings }: {
+  enabled: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+  onOpenSettings: () => void;
+}) {
+  const holdButton = useHoldButton(onToggle, onOpenSettings);
+
   return <div className="metronome-control">
     <button type="button" className={`metronome-toggle ${enabled ? "is-active" : ""}`} disabled={disabled}
       aria-label="Metronome" aria-pressed={enabled} aria-haspopup="dialog"
       aria-controls="metronome-settings" title="Metronome - Hold for settings"
-      onPointerDown={event => {
-        if (!event.isPrimary || event.button !== 0) return;
-        held.current = false;
-        origin.current = { x: event.clientX, y: event.clientY };
-        event.currentTarget.setPointerCapture(event.pointerId);
-        timer.current = window.setTimeout(() => {
-          held.current = true;
-          onOpenSettings();
-        }, 500);
-      }}
-      onPointerMove={event => {
-        const start = origin.current;
-        if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10) cancelHold();
-      }}
-      onPointerUp={cancelHold} onPointerCancel={cancelHold} onLostPointerCapture={cancelHold}
-      onContextMenu={event => {
-        event.preventDefault();
-        cancelHold();
-        held.current = true;
-        onOpenSettings();
-      }}
-      onKeyDown={event => {
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          onOpenSettings();
-        } else if (event.key === "Enter" || event.key === " ") {
-          held.current = false;
-        }
-      }}
-      onClick={() => {
-        if (!held.current) onToggle();
-        held.current = false;
-      }}>
+      {...holdButton}>
       <Icon name="metronome" />
     </button>
   </div>;
@@ -240,7 +291,10 @@ type AndroidDisplayBridge = {
   getStatusBarHidden: () => boolean;
   setStatusBarHidden: (hidden: boolean) => void;
   refreshStatusBarOverlap: () => void;
+  getMaxRefreshRate?: () => number;
+  setRefreshRateMode?: (mode: RefreshRateMode) => void;
 };
+type RefreshRateMode = "low" | "high";
 type StartupResult = "ok" | "failed" | "not_run";
 type AlphaStartupReport = {
   library: StartupResult;
@@ -264,10 +318,17 @@ declare global {
       cancelStarterLibraryDownload: () => void;
       releasePlaylistMidiFiles: () => void;
       installUpdate: (callbackId: string, tag: string, assetId: number, size: number, digest: string) => void;
+      cancelAppUpdate?: (callbackId: string) => boolean;
+      supportsFloatingLyrics?: () => boolean;
+      isFloatingLyricsEnabled?: () => boolean;
+      setFloatingLyricsEnabled?: (enabled: boolean) => void;
+      setFloatingLyricsAppearance?: (font: string, surface: string, text: string, muted: string, accent: string) => void;
     };
     __gnsynthAndroidPickerResult?: (result: AndroidPickerResult) => void;
     __gnsynthAndroidPickerImportStarted?: (id: string) => void;
     __gnsynthStarterLibraryProgress?: (percent: number) => void;
+    __gnsynthUpdateProgress?: (id: string, received: number, total: number) => void;
+    __gnsynthUpdateDownloadFinished?: (id: string) => void;
     __gnsynthHandleAndroidBack?: () => boolean;
   }
 }
@@ -379,50 +440,75 @@ function ChannelTileEq({ channel, gains, onOpen }: { channel: number; gains: Cha
   </button>;
 }
 
-function EqKnob({ band, gain, onChange }: { band: typeof channelEqBands[number]; gain: number; onChange: (value: number) => void }) {
-  const drag = useRef<{ pointerId: number; startY: number; gain: number } | null>(null);
-  const readout = `${gain > 0 ? "+" : ""}${gain} dB`;
-  const position = (gain + maxChannelEqGain) / (2 * maxChannelEqGain) * 270;
-  const setGain = (value: number) => {
-    onChange(Math.max(-maxChannelEqGain, Math.min(maxChannelEqGain, value)));
-  };
-  return <div className="channel-eq-knob-group">
-    <div className="channel-eq-band-label"><strong>{band}</strong><small>{channelEqFrequencies[band]}</small></div>
-    <div className="channel-eq-knob" tabIndex={0} role="slider" aria-label={`${band} EQ`} aria-orientation="vertical"
-      aria-valuemin={-maxChannelEqGain} aria-valuemax={maxChannelEqGain} aria-valuenow={gain} aria-valuetext={readout}
-      style={{ "--eq-position": `${position}deg`, "--eq-angle": `${position - 135}deg` } as CSSProperties}
+function RotaryKnob({ label, value, readout, min = 0, max, neutral = min, disabled, onChange }: {
+  label: string; value: number; readout: string; min?: number; max: number; neutral?: number;
+  disabled: boolean; onChange: (value: number) => void;
+}) {
+  const drag = useRef<{ pointerId: number; startY: number; value: number } | null>(null);
+  const range = max - min;
+  const position = (value - min) / range * 270;
+  function setValue(next: number) {
+    if (!disabled) onChange(Math.max(min, Math.min(max, next)));
+  }
+
+  return <div className="channel-eq-knob" tabIndex={disabled ? -1 : 0} role="slider" aria-label={label}
+      aria-orientation="vertical" aria-disabled={disabled} aria-valuemin={min} aria-valuemax={max}
+      aria-valuenow={value} aria-valuetext={readout}
+      style={{
+        "--eq-position": `${position}deg`,
+        "--eq-angle": `${position - 135}deg`,
+        "--knob-neutral": `${(neutral - min) / range * 270}deg`,
+      } as CSSProperties}
       onPointerDown={event => {
-        if (!event.isPrimary || event.button !== 0) return;
+        if (disabled || !event.isPrimary || event.button !== 0) return;
         event.currentTarget.focus({ preventScroll: true });
         event.currentTarget.setPointerCapture(event.pointerId);
-        drag.current = { pointerId: event.pointerId, startY: event.clientY, gain };
+        drag.current = { pointerId: event.pointerId, startY: event.clientY, value };
       }}
       onPointerMove={event => {
         const current = drag.current;
-        if (current?.pointerId === event.pointerId) setGain(current.gain + Math.round((current.startY - event.clientY) / 5));
+        if (current?.pointerId === event.pointerId) {
+          setValue(current.value + Math.round((current.startY - event.clientY) * range / 120));
+        }
       }}
       onLostPointerCapture={event => { if (drag.current?.pointerId === event.pointerId) drag.current = null; }}
       onKeyDown={event => {
         switch (event.key) {
           case "ArrowUp":
-          case "ArrowRight": setGain(gain + 1); break;
+          case "ArrowRight": setValue(value + 1); break;
           case "ArrowDown":
-          case "ArrowLeft": setGain(gain - 1); break;
-          case "Home": setGain(-maxChannelEqGain); break;
-          case "End": setGain(maxChannelEqGain); break;
+          case "ArrowLeft": setValue(value - 1); break;
+          case "Home": setValue(min); break;
+          case "End": setValue(max); break;
           default: return;
         }
         event.preventDefault();
       }}>
       <span className="channel-eq-knob-face" aria-hidden="true"><i /></span>
-    </div>
+    </div>;
+}
+
+function EqKnob({ band, gain, disabled, onChange }: { band: typeof channelEqBands[number]; gain: number; disabled: boolean; onChange: (value: number) => void }) {
+  const readout = `${gain > 0 ? "+" : ""}${gain} dB`;
+  return <div className="channel-eq-knob-group">
+    <div className="channel-eq-band-label"><strong>{band}</strong><small>{channelEqFrequencies[band]}</small></div>
+    <RotaryKnob label={`${band} EQ`} value={gain} readout={readout}
+      min={-maxChannelEqGain} max={maxChannelEqGain} neutral={0} disabled={disabled} onChange={onChange} />
     <div className="channel-eq-knob-adjust">
       <output>{readout}</output>
       <button type="button" className="btn" aria-label={`Decrease ${band} EQ by 1 dB`}
-        disabled={gain <= -maxChannelEqGain} onClick={() => setGain(gain - 1)}>−</button>
+        disabled={disabled || gain <= -maxChannelEqGain} onClick={() => onChange(gain - 1)}>−</button>
       <button type="button" className="btn" aria-label={`Increase ${band} EQ by 1 dB`}
-        disabled={gain >= maxChannelEqGain} onClick={() => setGain(gain + 1)}>+</button>
+        disabled={disabled || gain >= maxChannelEqGain} onClick={() => onChange(gain + 1)}>+</button>
     </div>
+  </div>;
+}
+
+function StripKnob({ caption, ...props }: ComponentPropsWithoutRef<typeof RotaryKnob> & { caption: string }) {
+  return <div className="desktop-strip-knob">
+    <RotaryKnob {...props} />
+    <span>{caption}</span>
+    <output>{props.readout}</output>
   </div>;
 }
 type SongEntry = { title: string; path: string; number: string | null };
@@ -475,6 +561,25 @@ function useExitPresence(open: boolean, exitMs: number) {
     return () => window.clearTimeout(timer);
   }, [open, retained, exitMs]);
   return open || retained;
+}
+
+function flashCollectionButton(button: HTMLButtonElement | null) {
+  const pulse = button?.querySelector(".collection-nav-pulse");
+  if (!pulse) return;
+  pulse.getAnimations().forEach(animation => animation.cancel());
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  pulse.animate(reducedMotion
+    ? [{ opacity: .7 }, { opacity: .7 }]
+    : [{ opacity: 0 }, { opacity: .85, offset: .35 }, { opacity: 0 }],
+    { duration: 1000, easing: "ease-in-out" });
+}
+
+function SongActionsExpand({ open, children }: { open: boolean; children: () => ReactNode }) {
+  const visible = useExitPresence(open, 200);
+  if (!visible) return null;
+  return <div className={`song-actions-expand${open ? " is-open" : ""}`} inert={!open}>
+    <div className="song-actions-clip">{children()}</div>
+  </div>;
 }
 
 function UserNamePrompt({ onSave, onSkip }: {
@@ -532,7 +637,7 @@ function PreferencesQrDialog({ qr, onClose }: { qr: PreferencesQr; onClose: () =
   </dialog>;
 }
 
-function AppSelect({ id, "aria-label": label, value, children, disabled, condensed, marquee, onChange }: {
+function AppSelect({ id, "aria-label": label, value, children, disabled, condensed, marquee, displayLabel, onChange }: {
   id?: string;
   "aria-label": string;
   value: string | number;
@@ -540,6 +645,7 @@ function AppSelect({ id, "aria-label": label, value, children, disabled, condens
   disabled?: boolean;
   condensed?: boolean;
   marquee?: boolean;
+  displayLabel?: string;
   onChange: (value: string) => void;
 }) {
   const menuId = useId();
@@ -570,7 +676,8 @@ function AppSelect({ id, "aria-label": label, value, children, disabled, condens
       const margin = 8;
       const above = anchor.top - viewportTop - gap - margin;
       const below = viewportBottom - anchor.bottom - gap - margin;
-      const width = Math.min(Math.max(anchor.width, 192), viewportRight - viewportLeft - 2 * margin);
+      const preferredWidth = button.closest(".preferences-window") ? anchor.width : Math.max(anchor.width, 192);
+      const width = Math.min(preferredWidth, viewportRight - viewportLeft - 2 * margin);
       const left = Math.max(viewportLeft + margin, Math.min(anchor.left, viewportRight - margin - width));
       popup.style.width = `${width}px`;
       popup.style.left = `${left}px`;
@@ -605,7 +712,7 @@ function AppSelect({ id, "aria-label": label, value, children, disabled, condens
     };
   }, [open]);
 
-  if (!window.GNSynthAndroid && !marquee) {
+  if (!window.GNSynthAndroid && !marquee && displayLabel === undefined) {
     return <select id={id} className={condensed ? "app-choice-condensed" : undefined} aria-label={label} value={value} disabled={disabled} onChange={event => onChange(event.currentTarget.value)}>
       {children}
     </select>;
@@ -628,7 +735,7 @@ function AppSelect({ id, "aria-label": label, value, children, disabled, condens
           setOpen(true);
         }
       }}>
-      <span>{renderChoiceLabel(selected?.label ?? value)}</span><Icon name="chevron-down" />
+      <span>{renderChoiceLabel(displayLabel ?? selected?.label ?? value)}</span><Icon name="chevron-down" />
     </button>
     {menuVisible && createPortal(<div ref={menu} id={menuId} className={`app-choice-menu${typographyClass}${open ? " is-open" : ""}`}
       role="listbox" tabIndex={-1} aria-label={label} inert={!open}
@@ -698,7 +805,7 @@ type LiveLyrics = {
 };
 
 const defaultChannels = (): MixerChannel[] => Array.from({ length: 16 }, (_, channel) => ({
-  channel, volume: 100, pan: 64, volumeOverride: false, panOverride: false, reverbDepth: 0, monitorSend: channel === 1 || channel === 9 ? 100 : 0, externalMidiOutput: null, eq: [0, 0, 0], muted: channel === 0, solo: false,
+  channel, volume: 100, pan: 64, volumeOverride: false, panOverride: false, reverbDepth: 0, monitorSend: 40, externalMidiOutput: null, eq: [0, 0, 0], muted: channel === 0, solo: false,
 }));
 const GM_PROGRAMS = ["ACOUSTIC GRAND PIANO", "BRIGHT ACOUSTIC PIANO", "ELECTRIC GRAND PIANO", "HONKY-TONK PIANO", "ELECTRIC PIANO 1", "ELECTRIC PIANO 2", "HARPSICHORD", "CLAVINET", "CELESTA", "GLOCKENSPIEL", "MUSIC BOX", "VIBRAPHONE", "MARIMBA", "XYLOPHONE", "TUBULAR BELLS", "DULCIMER", "DRAWBAR ORGAN", "PERCUSSIVE ORGAN", "ROCK ORGAN", "CHURCH ORGAN", "REED ORGAN", "ACCORDION", "HARMONICA", "TANGO ACCORDION", "ACOUSTIC GUITAR NYLON", "ACOUSTIC GUITAR STEEL", "ELECTRIC GUITAR JAZZ", "ELECTRIC GUITAR CLEAN", "ELECTRIC GUITAR MUTED", "OVERDRIVEN GUITAR", "DISTORTION GUITAR", "GUITAR HARMONICS", "ACOUSTIC BASS", "FINGERED BASS", "PICKED BASS", "FRETLESS BASS", "SLAP BASS 1", "SLAP BASS 2", "SYNTH BASS 1", "SYNTH BASS 2", "VIOLIN", "VIOLA", "CELLO", "CONTRABASS", "TREMOLO STRINGS", "PIZZICATO STRINGS", "ORCHESTRAL HARP", "TIMPANI", "STRING ENSEMBLE 1", "STRING ENSEMBLE 2", "SYNTH STRINGS 1", "SYNTH STRINGS 2", "CHOIR Aahs", "VOICE Oohs", "SYNTH VOICE", "ORCHESTRA HIT", "TRUMPET", "TROMBONE", "TUBA", "MUTED TRUMPET", "FRENCH HORN", "BRASS SECTION", "SYNTH BRASS 1", "SYNTH BRASS 2", "SOPRANO SAX", "ALTO SAX", "TENOR SAX", "BARITONE SAX", "OBOE", "ENGLISH HORN", "BASSOON", "CLARINET", "PICCOLO", "FLUTE", "RECORDER", "PAN FLUTE", "BLOWN BOTTLE", "SHAKUHACHI", "WHISTLE", "OCARINA", "SQUARE LEAD", "SAWTOOTH LEAD", "CALLIOPE LEAD", "CHIFF LEAD", "CHARANG LEAD", "VOICE LEAD", "FIFTHS LEAD", "BASS + LEAD", "NEW AGE PAD", "WARM PAD", "POLYSYNTH PAD", "CHOIR PAD", "BOWED PAD", "METALLIC PAD", "HALO PAD", "SWEEP PAD", "RAIN FX", "SOUNDTRACK FX", "CRYSTAL FX", "ATMOSPHERE FX", "BRIGHTNESS FX", "GOBLINS FX", "ECHOES FX", "SCI-FI FX", "SITAR", "BANJO", "SHAMISEN", "KOTO", "KALIMBA", "BAG PIPE", "FIDDLE", "SHANAI", "TINKLE BELL", "AGOGO", "STEEL DRUMS", "WOODBLOCK", "TAIKO DRUM", "MELODIC TOM", "SYNTH DRUM", "REVERSE CYMBAL", "GUITAR FRET NOISE", "BREATH NOISE", "SEASHORE", "BIRD TWEET", "TELEPHONE RING", "HELICOPTER", "APPLAUSE", "GUNSHOT"];
 
@@ -970,6 +1077,23 @@ export default function App() {
     const saved = Number(localStorage.getItem("pixel-synth-display-dpi"));
     return displayDpiOptions.includes(saved) ? saved : 96;
   });
+  const [maxRefreshRate, setMaxRefreshRate] = useState(() => window.GNSynthAndroid?.getMaxRefreshRate?.() ?? 60);
+  const [refreshRateMode, setRefreshRateMode] = useState<RefreshRateMode>(() => {
+    const saved = localStorage.getItem("gnsynth-refresh-rate");
+    return saved === "high" ? "high" : "low";
+  });
+  const supportsHighRefreshRate = maxRefreshRate > 60;
+  const effectiveRefreshRate = supportsHighRefreshRate ? refreshRateMode : "low";
+  useEffect(() => {
+    const updateDisplay = () => {
+      if (!document.hidden) setMaxRefreshRate(window.GNSynthAndroid?.getMaxRefreshRate?.() ?? 60);
+    };
+    document.addEventListener("visibilitychange", updateDisplay);
+    return () => document.removeEventListener("visibilitychange", updateDisplay);
+  }, []);
+  useEffect(() => {
+    window.GNSynthAndroid?.setRefreshRateMode?.(effectiveRefreshRate);
+  }, [effectiveRefreshRate]);
   const [appFont, setAppFont] = useState<keyof typeof appFonts>(() => {
     const saved = localStorage.getItem("pixel-synth-app-font");
     return (Object.keys(appFonts).find(font => font === saved) ?? "Inter") as keyof typeof appFonts;
@@ -981,6 +1105,12 @@ export default function App() {
   const [namePromptOpen, setNamePromptOpen] = useState(() => !userName);
   const [launchGreeting] = useState(() => userName ? chooseGreeting(userName, new Date()) : "");
   const alphaDiagnosticsAvailable = window.GNSynthAndroid?.isAlphaDiagnosticsAvailable?.() ?? false;
+  const [floatingLyricsAvailable] = useState(
+    () => window.GNSynthAndroid?.supportsFloatingLyrics?.() ?? false,
+  );
+  const [floatingLyricsEnabled, setFloatingLyricsEnabled] = useState(
+    () => window.GNSynthAndroid?.isFloatingLyricsEnabled?.() ?? false,
+  );
   const [alphaDiagnosticsEnabled, setAlphaDiagnosticsEnabled] = useState(
     () => window.GNSynthAndroid?.isAlphaDiagnosticsEnabled?.() ?? false,
   );
@@ -1256,9 +1386,24 @@ export default function App() {
   const [availableUpdate, setAvailableUpdate] = useState<AndroidUpdate | null>(null);
   const [updateStatus, setUpdateStatus] = useState("");
   const [updating, setUpdating] = useState(false);
+  const [updateDownload, setUpdateDownload] = useState<{ id: string; received: number; total: number; cancelling: boolean } | null>(null);
   const updateCheckInProgress = useRef(false);
   const lastUpdateCheck = useRef(0);
   const promptedUpdate = useRef<number | null>(null);
+  const cancelledUpdate = useRef<number | null>(null);
+  useEffect(() => {
+    window.__gnsynthUpdateProgress = (id, received, total) => {
+      if (Number.isFinite(received) && Number.isFinite(total) && total > 0) {
+        setUpdateDownload(current => current?.id === id && !current.cancelling
+          ? { ...current, received: Math.max(0, Math.min(received, total)), total } : current);
+      }
+    };
+    window.__gnsynthUpdateDownloadFinished = id => setUpdateDownload(current => current?.id === id ? null : current);
+    return () => {
+      delete window.__gnsynthUpdateProgress;
+      delete window.__gnsynthUpdateDownloadFinished;
+    };
+  }, []);
   const installUpdate = useCallback(async (knownUpdate?: AndroidUpdate, automatic = false) => {
     if (updateCheckInProgress.current) return;
     updateCheckInProgress.current = true;
@@ -1278,23 +1423,49 @@ export default function App() {
         }
       }
       const { assetId, version, tag, size, digest } = update;
+      if (automatic && cancelledUpdate.current === assetId) {
+        setUpdateStatus(`Version ${version} is available.`);
+        return;
+      }
       if (automatic && promptedUpdate.current === assetId) {
         setUpdateStatus(`Version ${version} is ready to install.`);
         return;
       }
       setUpdateStatus(`Preparing version ${version}…`);
-      const result = await requestAndroidResult((bridge, callbackId) =>
-        bridge.installUpdate(callbackId, tag, assetId, size, digest));
+      const result = await requestAndroidResult((bridge, callbackId) => {
+        if (bridge.cancelAppUpdate) setUpdateDownload({ id: callbackId, received: 0, total: size, cancelling: false });
+        bridge.installUpdate(callbackId, tag, assetId, size, digest);
+      });
+      if (result === "cancelled") {
+        cancelledUpdate.current = assetId;
+        setUpdateStatus("Update download cancelled.");
+        return;
+      }
+      cancelledUpdate.current = null;
       if (result !== "ready") promptedUpdate.current = assetId;
       else lastUpdateCheck.current = 0;
       setUpdateStatus(`Version ${version} is ready to install.`);
     } catch (error) {
       setUpdateStatus(error instanceof Error ? error.message : "Could not prepare the update. Try again later.");
     } finally {
+      setUpdateDownload(null);
       updateCheckInProgress.current = false;
       setUpdating(false);
     }
   }, []);
+  const updateDownloadControls = updateDownload && <div className="update-download-progress">
+    <div className="update-download-meter">
+      <label htmlFor="app-update-progress">{updateDownload.cancelling ? "Cancelling update…"
+        : updateDownload.received >= updateDownload.total ? "Verifying update…"
+        : `Downloading update · ${Math.floor(updateDownload.received / updateDownload.total * 100)}%`}</label>
+      <progress id="app-update-progress" max={updateDownload.total} value={updateDownload.received} />
+    </div>
+    <button type="button" className="btn" disabled={updateDownload.cancelling} onClick={() => {
+      if (window.GNSynthAndroid?.cancelAppUpdate?.(updateDownload.id)) {
+        setUpdateDownload(current => current?.id === updateDownload.id ? { ...current, cancelling: true } : current);
+      }
+    }}>Cancel</button>
+  </div>;
 
   useEffect(() => {
     if (!window.GNSynthAndroid || startupSplashVisible || namePromptOpen) return;
@@ -1314,7 +1485,31 @@ export default function App() {
   const [startupStep, setStartupStep] = useState("Starting up…");
   const [playbackStopped, setPlaybackStopped] = useState(false);
   const [channels, setChannels] = useState<MixerChannel[]>(defaultChannels);
-  const [liveChannelMix, setLiveChannelMix] = useState<{ songKey: string; channel: number; volume: number; pan: number } | null>(null);
+  const [lockedMixerSongs, setLockedMixerSongs] = useState(() => {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem("gnsynth-locked-mixer-songs") ?? "[]");
+      return new Set<string>(Array.isArray(saved) ? saved.filter((path): path is string => typeof path === "string") : []);
+    } catch {
+      return new Set<string>();
+    }
+  });
+  const mixerLocked = lockedMixerSongs.has(songKey);
+
+  useEffect(() => {
+    localStorage.setItem("gnsynth-locked-mixer-songs", JSON.stringify([...lockedMixerSongs]));
+  }, [lockedMixerSongs]);
+
+  function setSongMixerLocked(path: string, locked: boolean) {
+    if (!path) return;
+    setLockedMixerSongs(current => {
+      if (current.has(path) === locked) return current;
+      const next = new Set(current);
+      if (locked) next.add(path);
+      else next.delete(path);
+      return next;
+    });
+  }
+  const [liveChannelMix, setLiveChannelMix] = useState<{ songKey: string; values: ([number, number] | null)[] } | null>(null);
   const [eqChannelIndex, setEqChannelIndex] = useState<number | null>(null);
   const eqDialogRef = useRef<HTMLDialogElement>(null);
   const eqZoomOrigin = useRef<DOMRect | null>(null);
@@ -1375,7 +1570,11 @@ export default function App() {
     compactLayout.addEventListener("change", syncLayout);
     return () => compactLayout.removeEventListener("change", syncLayout);
   }, []);
-  const androidLandscape = Boolean(window.GNSynthAndroid) && isLandscape;
+  const desktopLayout = !window.GNSynthAndroid || !panelsBelowNavigation;
+  const [desktopMixerExpanded, setDesktopMixerExpanded] = useState(true);
+  const desktopMixerPresent = useExitPresence(desktopMixerExpanded, 260);
+  const androidLandscape = !desktopLayout && isLandscape;
+  const panicInPlayerControls = panelsBelowNavigation && !isLandscape;
   const selectedMobileMixerChannel = mobileMixerChannel ?? (androidLandscape ? channels[0]?.channel ?? null : null);
   const displayedMixerChannel = selectedMobileMixerChannel ?? exitingMixerChannel;
   const mobileStripTouchStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -1486,13 +1685,20 @@ export default function App() {
   const playbackProfileSnapshot = useRef({ key: "", value: "" });
   const meterPollBusy = useRef(false);
   const mixerSectionRef = useRef<HTMLElement>(null);
-  const playlistSectionRef = useRef<HTMLElement>(null);
   const playbackDockRef = useRef<HTMLElement>(null);
   const beatIndicatorRef = useRef<HTMLDivElement>(null);
-  const lyricsProgressRef = useRef<HTMLSpanElement>(null);
+  const dockProgressRef = useRef<HTMLSpanElement>(null);
   const lyricsViewportRef = useRef<HTMLDivElement>(null);
+  const mainLyricSlot = useRef<HTMLDivElement>(null);
+  const sectionLyricSlot = useRef<HTMLDivElement>(null);
+  const [currentLyricHost] = useState(() => {
+    const element = document.createElement("div");
+    element.className = "live-lyric-lines";
+    return element;
+  });
   const liveLyricsRef = useRef<LiveLyrics | null>(null);
-  const mobileTouchStartRef = useRef<{ x: number; y: number; id: number; fromLyrics: boolean } | null>(null);
+  const sectionTouchRef = useRef<SectionTouch | null>(null);
+  const suppressSectionSwipeClick = useRef(false);
 
   useLayoutEffect(() => {
     const dock = playbackDockRef.current;
@@ -1510,6 +1716,9 @@ export default function App() {
 
   const [mobileDrawer, setActiveMobileDrawer] = useState<"mixer" | "playlist" | "controls" | null>(null);
   const drawerScrim = panelsBelowNavigation ? null : mobileDrawer;
+  useEffect(() => {
+    if (desktopLayout && (mobileDrawer === "mixer" || mobileDrawer === "playlist")) setActiveMobileDrawer(null);
+  }, [desktopLayout, mobileDrawer]);
   const [closingDrawer, setClosingDrawer] = useState<"mixer" | "playlist" | null>(null);
   const mixerStripVisible = displayedMixerChannel !== null;
   useLayoutEffect(() => {
@@ -1630,7 +1839,90 @@ export default function App() {
     return mobileDrawer === drawer ? "mobile-drawer-visible" : "";
   }
   const [songQueue, setSongQueue] = useState<string[]>([]);
+  const queueNavRef = useRef<HTMLButtonElement>(null);
+  const playlistNavRef = useRef<HTMLButtonElement>(null);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [songLibraryOpen, setSongLibraryOpen] = useState(false);
+  const [sectionSlide, setSectionSlide] = useState<{ from: NavigationSection; to: NavigationSection; forward: boolean; finished: boolean } | null>(null);
+  const activeNavigationSection: NavigationSection | null = songLibraryOpen ? "library" : queueOpen ? "queue" : mobileDrawer;
+  const runningSectionSlide = sectionSlide?.to === activeNavigationSection && !sectionSlide.finished ? sectionSlide : null;
+  useEffect(() => {
+    if (!sectionSlide || sectionSlide.finished) return;
+    const timer = window.setTimeout(() => setSectionSlide({ ...sectionSlide, finished: true }), 220);
+    return () => window.clearTimeout(timer);
+  }, [sectionSlide]);
+
+  function navigateCompactSection(section: NavigationSection) {
+    const previous = activeNavigationSection;
+    const next = previous === section ? null : section;
+    const slide = previous && next && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? { from: previous, to: next, forward: navigationSectionOrder.indexOf(next) > navigationSectionOrder.indexOf(previous), finished: false }
+      : null;
+    setSectionSlide(slide);
+    setMobileDrawer(next === "mixer" || next === "playlist" || next === "controls" ? next : null);
+    if (slide && (previous === "mixer" || previous === "playlist")) setClosingDrawer(previous);
+    setSongLibraryOpen(next === "library");
+    setQueueOpen(next === "queue");
+  }
+
+  function sectionSlideDirection(section: NavigationSection) {
+    if (!runningSectionSlide) {
+      return sectionSlide?.from === section && activeNavigationSection !== section ? "hidden" : undefined;
+    }
+    if (runningSectionSlide.to === section) return runningSectionSlide.forward ? "enter-right" : "enter-left";
+    if (runningSectionSlide.from === section) return runningSectionSlide.forward ? "exit-left" : "exit-right";
+  }
+  function beginSectionSwipe(event: React.TouchEvent<HTMLElement>) {
+    if (event.touches.length !== 1) {
+      sectionTouchRef.current = null;
+      return;
+    }
+    suppressSectionSwipeClick.current = false;
+    sectionTouchRef.current = null;
+    const touch = event.touches[0];
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest("input, select, textarea, dialog, .playlist-drag-handle, .queue-drag-handle, .app-choice-menu")) return;
+
+    const candidates: SectionSwipe[] = [];
+    if (queueOpen && target.closest(".queue-modal-overlay") && !target.closest(".queue-track, button")) {
+      candidates.push({ section: "queue", axis: "y", direction: 1, opening: false });
+    } else if (panelsBelowNavigation && mobileDrawer === "mixer" && target.closest("#app-mixer")) {
+      candidates.push({ section: "mixer", axis: "x", direction: -1, opening: false });
+    } else if (panelsBelowNavigation && mobileDrawer === "playlist" && target.closest("#app-playlist")) {
+      candidates.push({ section: "playlist", axis: "x", direction: 1, opening: false });
+    } else if (panelsBelowNavigation && !activeNavigationSection && target.closest(".workspace-panels") && !target.closest("button, a")) {
+      if (target.closest(".lyrics-screen")) candidates.push(
+        { section: "library", axis: "y", direction: 1, opening: true },
+        { section: "queue", axis: "y", direction: -1, opening: true },
+      );
+      candidates.push(
+        { section: "mixer", axis: "x", direction: 1, opening: true },
+        { section: "playlist", axis: "x", direction: -1, opening: true },
+      );
+    }
+    if (candidates.length) sectionTouchRef.current = { x: touch.clientX, y: touch.clientY, id: touch.identifier, candidates };
+  }
+
+  function finishSectionSwipe(event: React.TouchEvent<HTMLElement>) {
+    const start = sectionTouchRef.current;
+    sectionTouchRef.current = null;
+    if (!start || event.touches.length) return;
+    const touch = Array.from(event.changedTouches).find(item => item.identifier === start.id);
+    if (!touch) return;
+    const x = touch.clientX - start.x;
+    const y = touch.clientY - start.y;
+    const swipe = start.candidates.find(candidate => {
+      const [primary, cross] = candidate.axis === "x" ? [x, y] : [y, x];
+      return primary * candidate.direction >= (candidate.axis === "x" ? 48 : 56) &&
+        Math.abs(primary) >= Math.abs(cross) * 1.2;
+    });
+    if (!swipe) return;
+    suppressSectionSwipeClick.current = true;
+    if (swipe.section === "library") setSongLibraryOpen(swipe.opening);
+    else if (swipe.section === "queue") setQueueOpen(swipe.opening);
+    else setMobileDrawer(swipe.opening ? swipe.section : null);
+  }
+
   const queueContentVisible = useExitPresence(queueOpen, 280);
   const [draggingQueueIndex, setDraggingQueueIndex] = useState<number | null>(null);
   const queueDragIndexRef = useRef<number | null>(null);
@@ -1657,6 +1949,93 @@ export default function App() {
     currentLine: "", nextLine: "", currentWord: "", currentLineNumber: 0, totalLines: 0, detectedTempo: 120,
     currentWordIndex: null, nextHighlightSeconds: null, nextHighlightKind: null, currentBeat: 1, beatsPerBar: 4, beatElapsedSeconds: 0, beatDurationSeconds: 0.5, channelInstruments: Array(16).fill(""),
   });
+  const sectionLyricsDocked = (!desktopLayout && mobileDrawer === "mixer") ||
+    (panelsBelowNavigation && !isLandscape && (songLibraryOpen || queueOpen || mobileDrawer === "playlist" || mobileDrawer === "controls"));
+  const sectionLyricsPresent = useExitPresence(sectionLyricsDocked, 300);
+  const sectionLyricsVisible = sectionLyricsPresent && lyrics.lyricsAvailable;
+  const currentLyricFirst = Math.max(1, lyrics.currentLineNumber || 1) % 2 === 1;
+  useLayoutEffect(() => {
+    const slot = sectionLyricsDocked ? sectionLyricSlot.current : mainLyricSlot.current;
+    if (!lyrics.lyricsAvailable || !slot) return;
+    const previous = currentLyricHost.parentElement;
+    const dock = () => {
+      slot.style.removeProperty("min-height");
+      currentLyricHost.classList.toggle("in-section-dock", sectionLyricsDocked);
+      slot.append(currentLyricHost);
+    };
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      dock();
+      return;
+    }
+
+    if (sectionLyricsDocked) {
+      dock();
+      if (previous === slot) return;
+      const slideIn = () => currentLyricHost.animate(
+        [{ transform: `translateY(${slot.offsetHeight}px)` }, { transform: "translateY(0)" }],
+        { duration: 240, easing: "cubic-bezier(.2,.8,.2,1)" },
+      );
+      if (previous !== mainLyricSlot.current || !previous?.isConnected) {
+        const slide = slideIn();
+        return () => slide.cancel();
+      }
+
+      // Reserve the dock's height while the same lyric element fades out in the main view.
+      slot.style.minHeight = `${slot.offsetHeight}px`;
+      currentLyricHost.classList.remove("in-section-dock");
+      previous.append(currentLyricHost);
+      const fadeOut = currentLyricHost.animate([{ opacity: 1 }, { opacity: 0 }],
+        { duration: 90, easing: "ease-in", fill: "forwards" });
+      let slide: Animation | undefined;
+      fadeOut.onfinish = () => {
+        if (!slot.isConnected) return;
+        dock();
+        fadeOut.cancel();
+        slide = slideIn();
+      };
+      return () => {
+        fadeOut.cancel();
+        slide?.cancel();
+        slot.style.removeProperty("min-height");
+      };
+    }
+
+    if (!previous?.isConnected || previous !== sectionLyricSlot.current) {
+      dock();
+      return;
+    }
+    const slideOut = currentLyricHost.animate(
+      [{ transform: "translateY(0)" }, { transform: `translateY(${previous.offsetHeight}px)` }],
+      { duration: 220, easing: "ease-in", fill: "forwards" },
+    );
+    let fadeIn: Animation | undefined;
+    slideOut.onfinish = () => {
+      if (slot.isConnected) {
+        dock();
+        fadeIn = currentLyricHost.animate([{ opacity: 0 }, { opacity: 1 }],
+          { duration: 140, easing: "ease-out" });
+      }
+      slideOut.cancel();
+    };
+    return () => {
+      slideOut.cancel();
+      fadeIn?.cancel();
+    };
+  }, [currentLyricHost, lyrics.lyricsAvailable, sectionLyricsDocked]);
+  useLayoutEffect(() => {
+    const slot = sectionLyricSlot.current;
+    const shell = slot?.parentElement;
+    if (!sectionLyricsVisible || !shell || !slot) return;
+    const measure = () => shell.style.setProperty("--section-lyrics-height", `${slot.offsetHeight}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(slot, { box: "border-box" });
+    return () => {
+      observer.disconnect();
+      shell.style.removeProperty("--section-lyrics-height");
+    };
+  }, [sectionLyricsVisible]);
+  useLayoutEffect(() => () => currentLyricHost.remove(), [currentLyricHost, lyrics.lyricsAvailable]);
   // Keep the opening lyric visible before the first word-highlight event,
   // then follow the active word without scrolling the surrounding page.
   useEffect(() => {
@@ -1856,7 +2235,6 @@ export default function App() {
   const dockWasPlayingRef = useRef(false);
   const autoAdvanceHandledRef = useRef("");
   const songLibraryRef = useRef<HTMLDivElement>(null);
-  const [songLibraryOpen, setSongLibraryOpen] = useState(false);
   const songLibraryContentVisible = useExitPresence(songLibraryOpen, 300);
   useEffect(() => {
     if (showSmallLibrary) return;
@@ -1927,6 +2305,17 @@ export default function App() {
     localStorage.setItem("pixel-synth-display-dpi", String(displayDpi));
     localStorage.setItem("pixel-synth-app-font", appFont);
   }, [displayDpi, appFont]);
+
+  useEffect(() => {
+    const android = window.GNSynthAndroid;
+    if (!floatingLyricsAvailable || !android?.setFloatingLyricsAppearance) return;
+    const themeStyle = getComputedStyle(document.documentElement);
+    const color = (property: string) => {
+      const value = themeStyle.getPropertyValue(property).trim();
+      return value.replace(/^#([\da-f])([\da-f])([\da-f])$/i, "#$1$1$2$2$3$3");
+    };
+    android.setFloatingLyricsAppearance(appFont, color("--surface"), color("--text"), color("--muted"), color("--accent"));
+  }, [appFont, floatingLyricsAvailable, isLightTheme, theme]);
 
   useEffect(() => {
     if (serverUrl) void invoke("set_lan_font", { font: appFont }).catch(error => setMessage(String(error)));
@@ -2354,6 +2743,7 @@ export default function App() {
 
   function enqueueSong(songPath: string) {
     setSongQueue(current => [...current, songPath]);
+    flashCollectionButton(queueNavRef.current);
     showToast(`${songTitleForPath(songPath)} added to Queue`);
   }
   const enqueueSongRef = useRef(enqueueSong);
@@ -2361,7 +2751,6 @@ export default function App() {
 
   function addSongToQueue(songPath: string) {
     enqueueSong(songPath);
-    setSongLibraryOpen(false);
     setSelectedLibrarySong(null);
   }
 
@@ -2452,8 +2841,8 @@ export default function App() {
     try { await start(); } catch (error) { setMessage(`Could not start song: ${String(error)}`); }
   }
 
-  function songPlaybackButtons(song: SongEntry, fromHistory = false) {
-    function runAction(action: (path: string) => Promise<void>) {
+  function librarySongButtons(song: SongEntry, fromHistory = false) {
+    function runAction(action: (path: string) => void | Promise<void>) {
       if (fromHistory) {
         closeMotionDialog(playedSongsDialogRef.current, () => {
           setPlayedSongsOpen(false);
@@ -2466,6 +2855,8 @@ export default function App() {
     return <>
       <button data-icon-only type="button" className="btn btn-small song-play-btn" disabled={busy} aria-label={`Play ${song.title}`} onClick={() => runAction(playSongFromCollection)}><Icon name="play" /></button>
       <button data-icon-only type="button" className="btn btn-small song-load-btn icon-action" disabled={busy} aria-label={`Load ${song.title}`} onClick={() => runAction(loadSongWithPlaybackGuard)}><Icon name="arrow-down" /></button>
+      <button data-icon-only className="btn btn-small song-queue-btn icon-action" aria-label={`Queue ${song.title}`} onClick={() => addSongToQueue(song.path)}><Icon name="list-plus" /></button>
+      <button className="btn btn-small song-add-btn" aria-label={`Add ${song.title} to playlist`} onClick={() => runAction(addToPlaylist)}><Icon name="list-plus" /> LIST</button>
     </>;
   }
 
@@ -2475,15 +2866,16 @@ export default function App() {
     const loaded = songKey === song.path && info.midi_loaded;
     const toggle = () => setSelectedLibrarySong(current => current === rowKey ? null : rowKey);
     return <div key={rowKey}
-      className={`library-song ${selected ? "library-song-selected" : ""} ${loaded ? (lyrics.playing ? "library-song-playing" : "library-song-loaded") : ""}`}
+      className={`library-song${selected ? " library-song-selected" : ""}`}
       onClick={toggle}>
-      <span className="song-title">{song.title}{reason && <small className="library-suggestion-reason">{reason}</small>}</span>
-      {loaded && <span className={`song-library-state ${lyrics.playing ? "is-playing" : "is-loaded"}`}>{lyrics.playing ? "● PLAYING" : "● LOADED"}</span>}
-      {selected && <div className="library-song-actions" onClick={event => event.stopPropagation()}>
-        {songPlaybackButtons(song)}
-        <button data-icon-only className="btn btn-small song-queue-btn icon-action" aria-label={`Queue ${song.title}`} onClick={() => addSongToQueue(song.path)}><Icon name="list-plus" /></button>
-        <button className="btn btn-small song-add-btn" aria-label={`Add ${song.title} to playlist`} onClick={() => addToPlaylist(song.path)}><Icon name="list-plus" /> LIST</button>
-      </div>}
+      <span className="song-title">
+        {song.title}{reason && <small className="library-suggestion-reason">{reason}</small>}
+        {loaded && <span className="song-library-status-dot" data-playing={lyrics.playing}
+          role="img" aria-label={lyrics.playing ? "Playing" : "Loaded"} title={lyrics.playing ? "Playing" : "Loaded"} />}
+      </span>
+      <SongActionsExpand open={selected}>{() => <div className="library-song-actions" onClick={event => event.stopPropagation()}>
+        {librarySongButtons(song)}
+      </div>}</SongActionsExpand>
     </div>;
   }
 
@@ -2917,6 +3309,7 @@ export default function App() {
       const title = songTitleForPath(songPath);
       const playlistName = playlists.find(playlist => playlist.id === playlistId)?.name ?? "Playlist";
       const added = await invoke<boolean>("add_song_to_playlist", { playlistId, songPath });
+      flashCollectionButton(playlistNavRef.current);
       showToast(added ? `${title} added to ${playlistName}` : `${title} is already in ${playlistName}`);
       await refreshPlaylists();
       await refreshPlaylistSongs(playlistId);
@@ -2945,6 +3338,7 @@ export default function App() {
         const result = await invoke<{ added: number; duplicates: number; skipped: number }>(
           "import_playlist_midi", { playlistId, paths },
         );
+        if (result.added > 0) flashCollectionButton(playlistNavRef.current);
         skipped += result.skipped;
         const library = await invoke<IndexedLibrary>("get_indexed_library");
         setLibraryIndex(library);
@@ -3116,6 +3510,7 @@ export default function App() {
       setSeekPreview(null);
       if (resetSong) {
         localStorage.removeItem(`gnsynth-instrument-overrides:${songPath}`);
+        setSongMixerLocked(songPath, false);
       }
       const [keyResult, chordResult] = await Promise.all([
         invoke<DetectedMidiKey[]>("detect_midi_key", { path: songPath }).catch(() => []),
@@ -3240,6 +3635,7 @@ export default function App() {
       } else {
         await invoke("reset_saved_song", { songKey: song.path });
         localStorage.removeItem(`gnsynth-instrument-overrides:${song.path}`);
+        setSongMixerLocked(song.path, false);
       }
       setSavedLibrarySongs(current => {
         const updated = new Set(current);
@@ -3365,6 +3761,7 @@ export default function App() {
 
 
   function updateChannel(index: number, patch: Partial<MixerChannel>) {
+    if (mixerLocked) return;
     setChannels(current => current.map((channel, i) => i === index ? {
       ...channel,
       ...patch,
@@ -3398,6 +3795,7 @@ export default function App() {
   }
 
   async function updateChannelSoundfont(index: number, selectedPath: string) {
+    if (mixerLocked) return;
     const resolvedSelection = selectedPath === PRIORITY_DEFAULT ? null : (selectedPath || null);
     // Sanitize every assignment before applying. A stale assignment on another
     // channel must never block this channel's real-time change.
@@ -3428,6 +3826,7 @@ export default function App() {
   }
 
   async function updateChannelInstrumentOverride(index: number, enabled: boolean, program: number) {
+    if (mixerLocked) return;
     const safeProgram = Math.max(0, Math.min(127, program));
     if (!info.initialized || !info.midi_loaded) {
       setMessage(`Cannot change CH ${index + 1} program: load a MIDI song and initialize the audio engine first.`);
@@ -3460,6 +3859,7 @@ export default function App() {
   }, [info.initialized, soundfonts]);
 
   async function updateChannelPercussionMode(index: number, selectedMode: string) {
+    if (mixerLocked) return;
     const mode: boolean | null = selectedMode === "percussion" ? true : selectedMode === "melodic" ? false : null;
     const updated = percussionModes.map((value, i) => i === index ? mode : value);
     setPercussionModes(updated);
@@ -3909,7 +4309,7 @@ export default function App() {
             beatRoot.children[index].classList.toggle("beat-active", index === activeBeat);
           }
         }
-        const progressNode = lyricsProgressRef.current;
+        const progressNode = dockProgressRef.current;
         if (progressNode) {
           const fraction = next.totalSeconds > 0 ? Math.min(1, Math.max(0, next.currentSeconds / next.totalSeconds)) : 0;
           const transform = `scaleX(${fraction})`;
@@ -3931,13 +4331,12 @@ export default function App() {
     return () => { active = false; window.clearTimeout(timer); };
   }, []);
 
-  const autoMixChannel = info.midi_loaded && !busy && selectedMobileMixerChannel !== null &&
+  const autoMixChannel = !desktopLayout && info.midi_loaded && !busy && selectedMobileMixerChannel !== null &&
     channels.some(channel => channel.channel === selectedMobileMixerChannel && (!channel.volumeOverride || !channel.panOverride))
     ? selectedMobileMixerChannel : null;
   // Freeze the mixer meters while its drawer closes so only the sheet moves.
   useEffect(() => {
-    if (focusView) return;
-    const mobileLayout = window.matchMedia("(max-width: 900px)");
+    if (focusView || (desktopLayout && !desktopMixerExpanded && eqChannelIndex === null)) return;
     const fills = [
       ...Array.from(mixerSectionRef.current?.querySelectorAll<HTMLElement>("[data-meter-channel]") ?? []),
       ...Array.from(eqDialogRef.current?.querySelectorAll<HTMLElement>("[data-meter-channel]") ?? []),
@@ -3967,20 +4366,25 @@ export default function App() {
     }
     let active = true;
     const poll = async () => {
-      if (meterPollBusy.current || (eqChannelIndex === null &&
-        (closingDrawer === "mixer" || (mobileLayout.matches && mobileDrawer !== "mixer")))) return;
+      if (meterPollBusy.current || (!desktopLayout && eqChannelIndex === null &&
+        (closingDrawer === "mixer" || mobileDrawer !== "mixer"))) return;
       meterPollBusy.current = true;
       try {
-        const [main, routed, sending, monitor, mix] = await invoke<[number[], boolean[], boolean[], number[], [number, number] | null]>(
-          "get_mixer_indicators", { channel: autoMixChannel },
+        const [main, routed, sending, monitor, mix, bank] = await invoke<[
+          number[], boolean[], boolean[], number[], [number, number] | null, [number, number][] | null,
+        ]>(
+          "get_mixer_indicators", { channel: autoMixChannel, allChannels: desktopLayout && desktopMixerExpanded && info.midi_loaded },
         );
         if (active) {
           paintMeters(main, monitor);
           paintIndicators(routed, sending);
-          if (mix && autoMixChannel !== null) {
-            const [volume, pan] = mix;
-            setLiveChannelMix(current => current?.songKey === songKey && current.channel === autoMixChannel &&
-              current.volume === volume && current.pan === pan ? current : { songKey, channel: autoMixChannel, volume, pan });
+          const values = bank ?? (mix && autoMixChannel !== null
+            ? Array.from({ length: 16 }, (_, index) => index === autoMixChannel ? mix : null)
+            : null);
+          if (values) {
+            setLiveChannelMix(current => current?.songKey === songKey &&
+              values.every((value, index) => value?.[0] === current.values[index]?.[0] &&
+                value?.[1] === current.values[index]?.[1]) ? current : { songKey, values });
           }
         }
       } catch { /* Engine may be shutting down; playback remains independent. */ }
@@ -3989,7 +4393,7 @@ export default function App() {
     void poll();
     const timer = window.setInterval(() => { void poll(); }, 50);
     return () => { active = false; window.clearInterval(timer); };
-  }, [info.initialized, focusView, mobileDrawer, closingDrawer, selectedMobileMixerChannel, advancedAudio, eqChannelIndex, autoMixChannel, songKey]);
+  }, [info.initialized, info.midi_loaded, desktopLayout, desktopMixerExpanded, focusView, mobileDrawer, closingDrawer, selectedMobileMixerChannel, advancedAudio, eqChannelIndex, autoMixChannel, songKey]);
 
   useEffect(() => {
     if (!window.GNSynthAndroid) return;
@@ -4045,14 +4449,16 @@ export default function App() {
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
-      if (songLibraryOpen && target && !songLibraryRef.current?.contains(target)) {
+      const switchesSection = target instanceof Element &&
+        (target.closest(".section-lyrics-return") || (panelsBelowNavigation && target.closest(".mobile-primary-nav")));
+      if (songLibraryOpen && target && !switchesSection && !songLibraryRef.current?.contains(target)) {
         setSongLibraryOpen(false);
         setSelectedLibrarySong(null);
       }
     };
     const onEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !document.querySelector("dialog[open]")) {
-        if (!window.GNSynthAndroid) {
+        if (desktopLayout) {
           cancelMixerTilePress();
           setActiveMobileDrawer(null);
         }
@@ -4068,7 +4474,7 @@ export default function App() {
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onEscape);
     };
-  }, [cancelMixerTilePress, songLibraryOpen]);
+  }, [cancelMixerTilePress, desktopLayout, panelsBelowNavigation, songLibraryOpen]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -4207,8 +4613,29 @@ export default function App() {
   </div>;
 
 
+  const playbackDockStatus = lyrics.playing ? "status-playing" : playbackStopped ? "status-stopped" : "status-normal";
   return (
-    <main className={`app-shell ${window.GNSynthAndroid ? "android-app" : "desktop-app"}${focusView ? " is-focus-view" : ""}${androidStatusBarHidden ? " android-status-bar-hidden" : ""}`}>
+    <main onTouchStart={beginSectionSwipe}
+      onTouchEnd={finishSectionSwipe} onTouchCancel={() => { sectionTouchRef.current = null; }}
+      onClickCapture={event => {
+        if (!suppressSectionSwipeClick.current || event.detail === 0) return;
+        suppressSectionSwipeClick.current = false;
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+      onPointerDownCapture={event => {
+        if (event.pointerType !== "touch") suppressSectionSwipeClick.current = false;
+      }}
+      className={`app-shell${desktopLayout ? " desktop-layout" : ""}${desktopLayout && !desktopMixerExpanded ? " desktop-mixer-collapsed" : ""}${desktopLayout && !desktopMixerPresent ? " desktop-mixer-space-released" : ""}${window.GNSynthAndroid ? " android-app" : ""}${focusView ? " is-focus-view" : ""}${androidStatusBarHidden ? " android-status-bar-hidden" : ""}`}>
+      {lyrics.lyricsAvailable && createPortal(
+        [
+          <div className="lyrics-current" key="current" style={{ order: currentLyricFirst ? 0 : 1 }}>
+            <LyricWords line={lyrics.currentLine || (sectionLyricsDocked ? "" : "Get ready…")} activeWord={lyrics.currentWordIndex} />
+          </div>,
+          <div className="lyrics-upcoming" key="upcoming" style={{ order: currentLyricFirst ? 1 : 0 }}>{lyrics.nextLine || " "}</div>,
+        ],
+        currentLyricHost,
+      )}
       {startupSplashVisible && <div className={`startup-splash${startupLoading ? "" : " is-exiting"}`}
         onAnimationEnd={event => {
           if (event.target === event.currentTarget && event.animationName === "splash-exit") setStartupSplashVisible(false);
@@ -4220,7 +4647,7 @@ export default function App() {
           <div className="startup-step" role="status">{startupStep}</div>
         </div>
       </div>}
-      <div className={`top-playback-dock ${lyrics.playing ? "status-playing" : playbackStopped ? "status-stopped" : "status-normal"}`}>
+      <div className={`top-playback-dock ${playbackDockStatus}`}>
         <div className="dock-song">
           <div className="dock-song-copy"><small>NOW PLAYING</small><div className="dock-song-title-row"><NowPlayingTitle title={lyrics.songTitle || songKey.split(/[\\/]/).pop() || "NO SONG LOADED"} /><div ref={beatIndicatorRef} className={`dock-beat-indicator ${lyrics.playing ? "beat-running" : ""}`} role="img" aria-label={`Beat ${lyrics.playing ? (((lyrics.currentBeat - 1 + Math.floor((lyrics.beatElapsedSeconds + beatAdvanceMs / 1000) / Math.max(0.001, lyrics.beatDurationSeconds))) % Math.max(1, lyrics.beatsPerBar || 4)) + 1) : "idle"} of ${lyrics.beatsPerBar || 4}`} title={`MIDI beat · ${tempo} BPM · visual advance ${beatAdvanceMs} ms`}>
             {Array.from({ length: 4 }, (_, index) => {
@@ -4258,19 +4685,18 @@ export default function App() {
         </div>
       </div>
       <nav className="mobile-primary-nav" aria-label="Main navigation">
-        <button type="button" aria-label="Mixer" aria-expanded={mobileDrawer === "mixer"} aria-controls="app-mixer" onClick={() => {
-          if (!window.GNSynthAndroid) setSelectedMobileMixerChannel(current => current ?? channels[0]?.channel ?? null);
-          setMobileDrawer(panelsBelowNavigation && mobileDrawer === "mixer" ? null : "mixer");
-        }}><Icon name="sliders-horizontal" /><span className="landscape-nav-label">Mixer</span></button>
+        <button type="button" className="mixer-nav-button" aria-label="Mixer"
+          aria-expanded={desktopLayout ? desktopMixerExpanded : mobileDrawer === "mixer"} aria-controls="app-mixer"
+          onClick={() => {
+            if (desktopLayout) setDesktopMixerExpanded(expanded => !expanded);
+            else navigateCompactSection("mixer");
+          }}><Icon name="sliders-horizontal" /><span className="landscape-nav-label">Mixer</span></button>
         <div ref={songLibraryRef} className={`top-song-library ${songLibraryOpen ? "is-open" : ""}`}>
-          <button type="button" className="song-library-trigger" aria-label="Song Library" title="Song Library" aria-expanded={songLibraryOpen} onClick={() => {
-            if (panelsBelowNavigation) {
-              setMobileDrawer(null);
-              setQueueOpen(false);
-            }
-            setSongLibraryOpen(open => !open);
-          }}><Icon name="music" /></button>
-          <div className={`top-song-menu ${songLibraryOpen ? "is-open" : "is-closed"}`} aria-hidden={!songLibraryOpen} inert={!songLibraryOpen}>
+          <SongLibraryTrigger expanded={songLibraryOpen} onOpenHistory={() => setPlayedSongsOpen(true)} onToggle={() => {
+            if (panelsBelowNavigation) navigateCompactSection("library");
+            else setSongLibraryOpen(open => !open);
+          }} />
+          <div className={`top-song-menu ${songLibraryOpen ? "is-open" : "is-closed"}`} data-section-slide={sectionSlideDirection("library")} aria-hidden={!songLibraryOpen} inert={!songLibraryOpen}>
             <div className="top-library-toolbar">
               <label className="library-search-field">
                 <Icon name="search" />
@@ -4299,23 +4725,26 @@ export default function App() {
             </div>}
           </div>
         </div>
-        <button type="button" className="queue-nav-button" onClick={() => {
-          if (panelsBelowNavigation) {
-            setMobileDrawer(null);
-            setSongLibraryOpen(false);
-          }
-          setQueueOpen(open => panelsBelowNavigation ? !open : true);
-        }} aria-label="Queue" aria-expanded={queueOpen} aria-controls="song-queue">{songQueue.length === 0 && <Icon name="list-ordered" />}<span className="landscape-nav-label">Queue</span>{songQueue.length > 0 && <span className="queue-count-banner">{songQueue.length}</span>}</button>
-        <button type="button" onClick={() => {
-          if (!window.GNSynthAndroid && window.matchMedia("(min-width: 901px)").matches) {
-            playlistSectionRef.current?.scrollIntoView({ block: "nearest" });
-          } else {
-            setMobileDrawer(panelsBelowNavigation && mobileDrawer === "playlist" ? null : "playlist");
-          }
-        }} aria-label="Playlist" aria-expanded={window.GNSynthAndroid || panelsBelowNavigation ? mobileDrawer === "playlist" : undefined} aria-controls="app-playlist"><Icon name="list-music" /><span className="landscape-nav-label">Playlist</span></button>
+        <button ref={queueNavRef} type="button" className="queue-nav-button" onClick={() => {
+          if (panelsBelowNavigation) navigateCompactSection("queue");
+          else setQueueOpen(true);
+        }} aria-label={songQueue.length ? `Queue, ${songQueue.length} ${songQueue.length === 1 ? "song" : "songs"}` : "Queue"} aria-expanded={queueOpen} aria-controls="song-queue">
+          <span className="collection-nav-pulse" aria-hidden="true" />
+          <Icon name="list-ordered" />
+          {songQueue.length > 0 && <span className="queue-count-banner" aria-hidden="true">{songQueue.length}</span>}
+          <span className="landscape-nav-label">Queue</span>
+        </button>
+        {!desktopLayout && <button ref={playlistNavRef} type="button" className="playlist-nav-button"
+          onClick={() => navigateCompactSection("playlist")} aria-label="Playlist" aria-expanded={mobileDrawer === "playlist"} aria-controls="app-playlist">
+          <span className="collection-nav-pulse" aria-hidden="true" />
+          <Icon name="list-music" /><span className="landscape-nav-label">Playlist</span>
+        </button>}
         <button data-icon-only type="button" className="mobile-more-controls" aria-label="More controls" aria-expanded={mobileDrawer === "controls"} aria-controls="player-controls-panel" onClick={() => {
-          setSongLibraryOpen(false);
-          setMobileDrawer(mobileDrawer === "controls" ? null : "controls");
+          if (panelsBelowNavigation) navigateCompactSection("controls");
+          else {
+            setSongLibraryOpen(false);
+            setMobileDrawer(mobileDrawer === "controls" ? null : "controls");
+          }
         }}><Icon name="ellipsis" /></button>
       </nav>
 
@@ -4350,6 +4779,17 @@ export default function App() {
                   <label><span><strong>Display DPI</strong><small>Scales the app interface.</small></span><AppSelect aria-label="Display DPI" value={displayDpi} onChange={value => setDisplayDpi(Number(value))}>
                     {displayDpiOptions.map(dpi => <option key={dpi} value={dpi}>{dpi} DPI ({Math.round(dpi / 96 * 100)}%)</option>)}
                   </AppSelect></label>
+                  {window.GNSynthAndroid?.setRefreshRateMode && <label>
+                    <span><strong>Refresh rate</strong><small>{supportsHighRefreshRate ? "Sets the preferred refresh rate for GNSynth." : "This screen doesn’t support High."}</small></span>
+                    <AppSelect aria-label="Refresh rate" value={effectiveRefreshRate} disabled={!supportsHighRefreshRate} onChange={value => {
+                      if (value !== "low" && value !== "high") return;
+                      setRefreshRateMode(value);
+                      localStorage.setItem("gnsynth-refresh-rate", value);
+                    }}>
+                      <option value="low">Low</option>
+                      <option value="high">High</option>
+                    </AppSelect>
+                  </label>}
                   <label><strong>Font Chooser</strong><AppSelect aria-label="Font Chooser" value={appFont} onChange={value => setAppFont(value as keyof typeof appFonts)}>
                     {Object.keys(appFonts).map(font => <option key={font}>{font}</option>)}
                   </AppSelect></label>
@@ -4372,6 +4812,14 @@ export default function App() {
                     }} />
                   </label>
                   <label><span><strong>Full Screen</strong></span><input type="checkbox" role="switch" aria-label="Full Screen" checked={window.GNSynthAndroid ? androidStatusBarHidden : isFullscreen} onChange={() => void toggleFullscreen()} /></label>
+                  {floatingLyricsAvailable && <label>
+                    <span><strong>Floating lyrics when minimized</strong><small>Show the current and next lyric lines while a song is playing.</small></span>
+                    <input type="checkbox" role="switch" checked={floatingLyricsEnabled} onChange={event => {
+                      const enabled = event.currentTarget.checked;
+                      window.GNSynthAndroid?.setFloatingLyricsEnabled?.(enabled);
+                      setFloatingLyricsEnabled(enabled);
+                    }} />
+                  </label>}
                   <label><span><strong>Smooth Stop</strong><small>Fades active playback before stopping or changing songs.</small></span>
                     <input type="checkbox" role="switch" checked={smoothStopEnabled} onChange={event => {
                       const enabled = event.currentTarget.checked;
@@ -4406,6 +4854,7 @@ export default function App() {
                     {availableUpdate && <button type="button" className="btn btn-primary"
                       disabled={updating} onClick={() => void installUpdate(availableUpdate)}>Install update</button>}
                   </div>
+                  {preferencesOpen && preferencesTab === "general" && updateDownloadControls}
                 </section>}
               </div></Activity>}
               {visitedPreferencesTabs.includes("library") && <Activity mode={preferencesTab === "library" ? "visible" : "hidden"}><div className="preferences-panel">
@@ -4729,7 +5178,7 @@ export default function App() {
           <div ref={libraryBrowseScrollRef} className="library-browser-scroll">
             {browsedSongs.length ? <ul className="library-browser-list">
               {browsedSongs.slice(visibleLibraryPage * libraryBrowsePageSize, (visibleLibraryPage + 1) * libraryBrowsePageSize).map(song => {
-                const hasSavedState = savedLibrarySongs.has(song.path) ||
+                const hasSavedState = savedLibrarySongs.has(song.path) || lockedMixerSongs.has(song.path) ||
                   readSongInstrumentOverrides(song.path).some(override => override.enabled);
                 return <li key={song.path}>
                   <div className="library-browser-song">
@@ -4791,13 +5240,12 @@ export default function App() {
         onCancel={event => { event.preventDefault(); closeMotionDialog(event.currentTarget); }}
         onClick={event => { if (event.target === event.currentTarget) closeMotionDialog(event.currentTarget); }}>
         <section className="played-songs">
-          <div className="played-songs-heading">
-            <h2 id="played-songs-title">Played Songs</h2>
+          <header className="played-songs-heading">
+            <h2 id="played-songs-title"><Icon name="history" /> Played Songs</h2>
             <div className="played-songs-header-actions">
-              {playedSongs && <span className="preferences-count">{playedSongs.length} / 100</span>}
               <button data-icon-only type="button" className="preferences-close" aria-label="Close played songs" onClick={() => closeMotionDialog(playedSongsDialogRef.current)}><Icon name="x" /></button>
             </div>
-          </div>
+          </header>
           {playedSongsError && <div className="library-empty" role="status">{playedSongsError}</div>}
           {!playedSongsError && !playedSongs && <div className="library-empty">Loading playback history…</div>}
           {!playedSongsError && playedSongs?.length === 0 && <div className="library-empty">No songs played yet.</div>}
@@ -4806,53 +5254,22 @@ export default function App() {
               const selected = selectedPlayedSong === song.id;
               return <li key={song.id} className={`library-song${selected ? " library-song-selected" : ""}`}>
                 <button type="button" className="played-song-details" aria-expanded={selected} onClick={() => setSelectedPlayedSong(selected ? null : song.id)}>
-                  <span className="played-song-title">
-                    <span className="song-title">{song.title}</span>
-                  </span>
+                  <span className="song-title"><MarqueeLabel text={song.title} /></span>
                   <span className="played-song-meta">
                     <time dateTime={song.playedAt}>{playedSongDate.format(new Date(song.playedAt))}</time>
                     <span>{formatTime(song.playedSeconds)} played</span>
                   </span>
                 </button>
-                {selected && <div className="library-song-actions">{songPlaybackButtons(song, true)}</div>}
+                <SongActionsExpand open={selected}>{() => <div className="library-song-actions">{librarySongButtons(song, true)}</div>}</SongActionsExpand>
               </li>;
             })}
           </ul>}
         </section>
       </dialog>}
 
-      <div className="two-column-layout workspace-panels"
-        onTouchStart={event => {
-          const touch = event.touches.length === 1 ? event.touches[0] : null;
-          const target = event.target;
-          const fromLyrics = target instanceof Element && !!target.closest(".lyrics-screen") && !target.closest("button, input, select, a");
-          mobileTouchStartRef.current = touch ? { x: touch.clientX, y: touch.clientY, id: touch.identifier, fromLyrics } : null;
-        }}
-        onTouchCancel={() => { mobileTouchStartRef.current = null; }}
-        onTouchEnd={event => {
-          const start = mobileTouchStartRef.current;
-          mobileTouchStartRef.current = null;
-          if (!start || event.touches.length || !panelsBelowNavigation) return;
-          const touch = Array.from(event.changedTouches).find(item => item.identifier === start.id);
-          if (!touch) return;
-          const dx = touch.clientX - start.x;
-          const dy = touch.clientY - start.y;
-          if (start.fromLyrics && !mobileDrawer && !songLibraryOpen && !queueOpen &&
-              Math.abs(dy) >= 56 && Math.abs(dy) >= Math.abs(dx) * 1.25) {
-            if (dy > 0) setSongLibraryOpen(true);
-            else setQueueOpen(true);
-            return;
-          }
-          if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
-          if (mobileDrawer === "mixer" && dx < -42) { setMobileDrawer(null); return; }
-          if (mobileDrawer === "playlist" && dx > 42) { setMobileDrawer(null); return; }
-          if (mobileDrawer === "controls" || songLibraryOpen || queueOpen) return;
-          // Edge zones are deliberately generous for touchscreens and gesture navigation.
-          if (start.x < 96 && dx > 42) setMobileDrawer("mixer");
-          else if (start.x > window.innerWidth - 96 && dx < -42) setMobileDrawer("playlist");
-        }}>
+      <div className="two-column-layout workspace-panels">
 
-      <section className="lyrics-workspace">
+      <section className="lyrics-workspace" aria-label="Lyrics">
         {displayedMainSuggestion && <section ref={mainSuggestionsRef}
           className={`lyrics-suggestions${visibleMainSuggestion ? "" : " is-exiting"}`}
           aria-label="Suggested next" inert={!visibleMainSuggestion}
@@ -4881,7 +5298,7 @@ export default function App() {
                 setExpandedMainSuggestion(null);
               }}><Icon name="x" /></button>
           </div>
-          {mainSuggestionExpanded && <div id="main-suggestion-actions" className="lyrics-suggestion-actions">
+          <SongActionsExpand open={mainSuggestionExpanded}>{() => <div id="main-suggestion-actions" className="lyrics-suggestion-actions">
             <button type="button" className="lyrics-suggestion-play" disabled={busy}
               onClick={() => void playSongFromCollection(displayedMainSuggestion.song.path)}><Icon name="play" /> Play</button>
             <button type="button" disabled={busy}
@@ -4889,12 +5306,8 @@ export default function App() {
             <button type="button" onClick={() => addSongToQueue(displayedMainSuggestion.song.path)}><Icon name="list-plus" /> Queue</button>
             <button type="button" aria-label={`Add ${displayedMainSuggestion.song.title} to playlist`}
               onClick={() => void addToPlaylist(displayedMainSuggestion.song.path)}><Icon name="list-music" /> Playlist</button>
-          </div>}
+          </div>}</SongActionsExpand>
         </section>}
-        <div className="lyrics-head">
-          <div><div className="kicker">EMBEDDED MIDI LYRICS</div><h2>Live lyrics</h2></div>
-          <div className={`lyrics-live-state ${lyrics.playing ? "is-playing" : ""}`}><i/>{lyrics.playing ? "PLAYING" : "STANDBY"}</div>
-        </div>
         <div className="collapse-body"><div className="lyrics-screen">
           <div className="lyrics-font-controls" aria-label="Lyrics font size">
             <button data-icon-only type="button" aria-label="Decrease lyrics font size" onClick={() => setLyricsFontSize(size => Math.max(20, size - 2))}><Icon name="minus" /></button>
@@ -4903,30 +5316,15 @@ export default function App() {
           {lyrics.lyricsAvailable ? (
             <>
               <div className="lyrics-lines-viewport" ref={lyricsViewportRef} aria-live="off" style={{ fontSize: `${lyricsFontSize}px` }}>
-              {(() => {
-                const currentNumber = Math.max(1, lyrics.currentLineNumber || 1);
-                const currentLineFirst = currentNumber % 2 === 1;
-                const renderLine = (isCurrent: boolean) => {
-                  const line = isCurrent ? (lyrics.currentLine || "Get ready…") : (lyrics.nextLine || " ");
-                  if (!isCurrent) return <div className="lyrics-upcoming" key="upcoming-line">{line}</div>;
-                  const tokens = line.split(/(\s+)/);
-                  let wordIndex = 0;
-                  return <div className="lyrics-current" key="current-line">{tokens.map((token, tokenIndex) => {
-                    if (!token.trim()) return <span key={`space-${tokenIndex}`}>{token}</span>;
-                    const active = lyrics.currentWordIndex !== null && lyrics.currentWordIndex !== undefined && wordIndex === lyrics.currentWordIndex;
-                    const current = wordIndex++;
-                    return active ? <span key={`word-${current}`} className="word-highlight">{token}</span> : <span key={`word-${current}`}>{token}</span>;
-                  })}</div>;
-                };
-                return <>{currentLineFirst ? <>{renderLine(true)}{renderLine(false)}</> : <>{renderLine(false)}{renderLine(true)}</>}</>;
-              })()}
+                <div ref={mainLyricSlot} className="main-lyric-slot" />
               </div>
-              <div className="lyrics-countdown">
-                {lyrics.nextHighlightSeconds !== null && lyrics.nextHighlightSeconds >= 5
-                  ? `NEXT ${lyrics.nextHighlightKind || "LYRIC"} IN ${String(Math.floor(Math.ceil(lyrics.nextHighlightSeconds) / 60)).padStart(2, "0")}:${String(Math.ceil(lyrics.nextHighlightSeconds) % 60).padStart(2, "0")}`
-                  : " "}
+              <div className={`live-lyric-status${sectionLyricsDocked ? " is-hidden" : ""}`} aria-hidden={sectionLyricsDocked}>
+                <div className="lyrics-countdown">
+                  {lyrics.nextHighlightSeconds !== null && lyrics.nextHighlightSeconds >= 5
+                    ? `NEXT ${lyrics.nextHighlightKind || "LYRIC"} IN ${String(Math.floor(Math.ceil(lyrics.nextHighlightSeconds) / 60)).padStart(2, "0")}:${String(Math.ceil(lyrics.nextHighlightSeconds) % 60).padStart(2, "0")}`
+                    : " "}
+                </div>
               </div>
-              <div className="lyrics-progress"><span ref={lyricsProgressRef} style={{ transform: `scaleX(${progress / 100})` }}/></div>
             </>
           ) : (
             <div className="lyrics-empty">{songKey ? "No embedded MIDI lyrics found in this song." : (userName && launchGreeting) || "Load a MIDI file containing embedded lyrics."}</div>
@@ -4935,13 +5333,10 @@ export default function App() {
 </div>
       </section>
 
-      <section id="app-playlist" ref={playlistSectionRef} className={`playlist-panel collapsible-panel mobile-drawer-panel ${drawerClass("playlist")}`} inert={closingDrawer === "playlist"} onTransitionEnd={event => finishDrawerClose("playlist", event)}>
+      <section id="app-playlist" className={`playlist-panel collapsible-panel${desktopLayout ? "" : ` mobile-drawer-panel ${drawerClass("playlist")}`}`} data-section-slide={desktopLayout ? undefined : sectionSlideDirection("playlist")} inert={!desktopLayout && closingDrawer === "playlist"} onTransitionEnd={event => finishDrawerClose("playlist", event)}>
         <div className="section-title-row playlist-toolbar">
           <div className="playlist-heading">
-            <div className="playlist-heading-copy">
-              <h2>Playlist</h2>
-              <div className="playlist-duration-total">{playlistSongs.length} {playlistSongs.length === 1 ? "song" : "songs"} · {formatSongDuration(playlistSongs.reduce((sum, path) => sum + (playlistDurations[path] ?? 0), 0))}</div>
-            </div>
+            <h2>Playlist</h2>
             <button type="button" className="playlist-import-midi" disabled={selectedPlaylist === "" || busy}
               onClick={() => void importPlaylistMidi()}><Icon name="plus" /> Import MIDI</button>
           </div>
@@ -4972,6 +5367,7 @@ export default function App() {
         </div>
         <div className="playlist-options-row">
           <label className="playlist-autoplay-toggle"><input type="checkbox" checked={playlistAutoplay} disabled={selectedPlaylist === ""} onChange={e => { const enabled = e.target.checked; setPlaylistAutoplay(enabled); if (selectedPlaylist !== "") localStorage.setItem(`pixel-synth-playlist-autoplay-${selectedPlaylist}`, String(enabled)); }} /><span className="playlist-autoplay-switch" /><span>Autoplay next song</span></label>
+          <div className="playlist-duration-total">{playlistSongs.length} {playlistSongs.length === 1 ? "song" : "songs"} · {formatSongDuration(playlistSongs.reduce((sum, path) => sum + (playlistDurations[path] ?? 0), 0))}</div>
         </div>
         <div ref={playlistListRef} className="playlist-track-list" onPointerMove={e => movePlaylistDragAt(e.clientY)} onPointerUp={() => void finishPlaylistDrag()} onPointerCancel={() => void finishPlaylistDrag()}>
           {playlistSongs.map((path, index) => {
@@ -4979,16 +5375,17 @@ export default function App() {
             const title = song?.title || path.split(/[\\/]/).pop() || path;
             const isCurrent = songKey === path;
             const selected = selectedPlaylistSong === path;
-            return <div data-playlist-index={index} className={`playlist-track ${isCurrent ? (lyrics.playing ? "playlist-track-playing" : "playlist-track-loaded") : ""} ${draggingPlaylistIndex === index ? "playlist-track-dragging" : ""}`} key={path} onClick={() => setSelectedPlaylistSong(current => current === path ? null : path)} onPointerEnter={() => movePlaylistDrag(index)} onContextMenu={e => { e.preventDefault(); setSelectedPlaylistSong(path); setPlaylistContext({x:Math.min(e.clientX, window.innerWidth-230),y:Math.min(e.clientY, window.innerHeight-170),path}); }}>
-              {selected ? <button data-icon-only type="button" className="playlist-drag-handle" aria-label={`Drag ${title} to reorder`} onClick={e => e.stopPropagation()} onPointerDown={e => { beginPlaylistDrag(index, e); e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={e => movePlaylistDragAt(e.clientY)} onPointerUp={() => void finishPlaylistDrag()} onPointerCancel={() => void finishPlaylistDrag()}><Icon name="grip-vertical" /></button> : <span className="playlist-drag-handle" aria-hidden="true" />}
+            const toggle = () => setSelectedPlaylistSong(current => current === path ? null : path);
+            return <div data-playlist-index={index} className={`playlist-track ${isCurrent ? (lyrics.playing ? "playlist-track-playing" : "playlist-track-loaded") : ""} ${draggingPlaylistIndex === index ? "playlist-track-dragging" : ""}`} key={path} onClick={toggle} onPointerEnter={() => movePlaylistDrag(index)} onContextMenu={e => { e.preventDefault(); setSelectedPlaylistSong(path); setPlaylistContext({x:Math.min(e.clientX, window.innerWidth-230),y:Math.min(e.clientY, window.innerHeight-170),path}); }}>
               <span className="playlist-track-number">{String(index + 1).padStart(2, "0")}</span>
-              <PlaylistSongTitle title={title} expanded={selected} />
+              <PlaylistSongTitle title={title} expanded={selected} onToggle={toggle} />
               <span className="playlist-track-duration">{formatSongDuration(playlistDurations[path] ?? 0)}</span>
-              {selected && <div className="playlist-track-controls" onClick={e => e.stopPropagation()}>
-                <button data-icon-only className="btn btn-small song-play-btn playlist-play-icon" aria-label={`Play ${title}`} onClick={() => void playSongFromCollection(path)}><Icon name="play" /></button>
-                <button data-icon-only className="btn btn-small playlist-load-icon" aria-label={`Load ${title}`} onClick={() => void loadSongWithPlaybackGuard(path)}><Icon name="arrow-down" /></button>
-                <button data-icon-only type="button" className="btn btn-small playlist-more-btn" aria-label={`More actions for ${title}`} onPointerDown={e => e.stopPropagation()} onClick={e => { e.preventDefault(); e.stopPropagation(); const r=e.currentTarget.getBoundingClientRect(); setPlaylistContext({x:Math.max(8,Math.min(r.right-230,window.innerWidth-238)),y:Math.max(8,Math.min(r.bottom,window.innerHeight-170)),path}); }}><Icon name="ellipsis" /></button>
-              </div>}
+              <SongActionsExpand open={selected}>{() => <div className="playlist-track-controls" onClick={e => e.stopPropagation()}>
+                <button type="button" className="btn song-play-btn playlist-action" aria-label={`Play ${title}`} onClick={() => void playSongFromCollection(path)}><Icon name="play" /> Play</button>
+                <button type="button" className="btn playlist-action" aria-label={`Load ${title}`} onClick={() => void loadSongWithPlaybackGuard(path)}><Icon name="arrow-down" /> Load</button>
+                <button type="button" className="btn playlist-action" aria-label={`More actions for ${title}`} onPointerDown={e => e.stopPropagation()} onClick={e => { e.preventDefault(); e.stopPropagation(); const r=e.currentTarget.getBoundingClientRect(); setPlaylistContext({x:Math.max(8,Math.min(r.right-230,window.innerWidth-238)),y:Math.max(8,Math.min(r.bottom,window.innerHeight-170)),path}); }}><Icon name="ellipsis" /> More</button>
+                <button data-icon-only type="button" className="playlist-drag-handle" aria-label={`Drag ${title} to reorder`} onClick={e => e.stopPropagation()} onPointerDown={e => { beginPlaylistDrag(index, e); e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={e => movePlaylistDragAt(e.clientY)} onPointerUp={() => void finishPlaylistDrag()} onPointerCancel={() => void finishPlaylistDrag()}><Icon name="grip-vertical" /></button>
+              </div>}</SongActionsExpand>
             </div>;
           })}
           {playlistSongs.length === 0 && <div className="library-empty">{selectedPlaylist === ""
@@ -4998,31 +5395,46 @@ export default function App() {
       </section>
       </div>
 
-      <section id="app-mixer" ref={mixerSectionRef} className={`mixer-section mobile-drawer-panel ${drawerClass("mixer")}`} inert={closingDrawer === "mixer"} onTransitionEnd={event => finishDrawerClose("mixer", event)}>
+      <section id="app-mixer" ref={mixerSectionRef} aria-label="Mixer"
+        className={desktopLayout ? "desktop-mixer" : `mixer-section mobile-drawer-panel ${drawerClass("mixer")}${sectionLyricsVisible ? " has-docked-lyrics" : ""}`}
+        data-section-slide={desktopLayout ? undefined : sectionSlideDirection("mixer")}
+        inert={desktopLayout ? !desktopMixerExpanded : closingDrawer === "mixer"} onTransitionEnd={event => finishDrawerClose("mixer", event)}>
         <div className="section-title-row mixer-section-toolbar">
           <div className="mixer-title-actions">
             <h2 className="mixer-panel-title">MIXER</h2>
             <div className="mixer-utility-actions">
-              <button type="button" className="quick-mute-toggle" title="Mute the voice melody and other channels except percussion and bass. Use channel 2 as the bass fallback." disabled={busy} onClick={applyQuickMute}><Icon name="volume-x" /><MarqueeLabel text="QUICK MUTE" /></button>
-              <button type="button" className="unmute-all-toggle" onClick={unmuteAllChannels}><Icon name="volume-2" /><MarqueeLabel text="UNMUTE ALL" /></button>
-              {advancedAudio && <button type="button" className="monitor-mode-toggle" aria-pressed={monitorModeEnabled}
+              <button type="button" className="btn mixer-lock-toggle" aria-label="Mixer lock" aria-pressed={mixerLocked}
+                disabled={busy || !songKey || !info.midi_loaded}
+                title={mixerLocked ? "Unlock mixer controls" : "Lock mixer controls"}
+                onClick={() => setSongMixerLocked(songKey, !mixerLocked)}><Icon name="lock" />{mixerLocked ? "LOCKED" : "LOCK"}</button>
+              <button type="button" className="quick-mute-toggle" title="Mute the voice melody and other channels except percussion and bass. Use channel 2 as the bass fallback." disabled={busy || mixerLocked} onClick={applyQuickMute}><Icon name="volume-x" /><MarqueeLabel text="QUICK MUTE" /></button>
+              <button type="button" disabled={mixerLocked} className="unmute-all-toggle" onClick={unmuteAllChannels}><Icon name="volume-2" /><MarqueeLabel text="UNMUTE ALL" /></button>
+              {advancedAudio && <button type="button" disabled={mixerLocked} className="monitor-mode-toggle" aria-pressed={monitorModeEnabled}
                 onClick={() => setMonitorModeEnabled(enabled => !enabled)}><MarqueeLabel text="MONITOR MODE" /></button>}
             </div>
           </div>
         </div>
         <div className="collapse-body">
-          {advancedAudio && <details className="mixer-output-faders">
+          {advancedAudio && (desktopLayout ? <div className="mixer-output-faders desktop-mixer-outputs">
+            {([
+              { label: "Main output", icon: "volume-2", value: mainOutputPercent, setValue: setMainOutputPercent },
+              { label: "Monitor output", icon: "headphones", value: monitorOutputPercent, setValue: setMonitorOutputPercent },
+            ] as const).map(({ label, icon, value, setValue }) => <label key={label} className="mixer-output-level">
+              <Icon name={icon} /> {label} <b>{value}%</b>
+              <GuardedRange disabled={mixerLocked} aria-label={`${label} level percentage`} min="0" max="100" value={value} onValueChange={setValue} />
+            </label>)}
+          </div> : <details className="mixer-output-faders">
             <summary>
               <span className="mixer-output-level"><Icon name="volume-2" /> MAIN OUTPUT <b>{mainOutputPercent}%</b></span>
               <span className="mixer-output-level monitor"><Icon name="headphones" /> MONITOR OUTPUT <b>{monitorOutputPercent}%</b></span>
               <Icon name="chevron-down" className="mixer-output-chevron" />
             </summary>
             <div className="mixer-output-sliders">
-              <label className="mixer-output-fader"><GuardedRange aria-label="Main output level percentage" min="0" max="100" step="1" value={mainOutputPercent} onValueChange={value => setMainOutputPercent(value)} /></label>
-              <label className="mixer-output-fader monitor"><GuardedRange aria-label="Monitor output level percentage" min="0" max="100" step="1" value={monitorOutputPercent} onValueChange={value => setMonitorOutputPercent(value)} /></label>
+              <label className="mixer-output-fader"><GuardedRange disabled={mixerLocked} aria-label="Main output level percentage" min="0" max="100" step="1" value={mainOutputPercent} onValueChange={value => setMainOutputPercent(value)} /></label>
+              <label className="mixer-output-fader monitor"><GuardedRange disabled={mixerLocked} aria-label="Monitor output level percentage" min="0" max="100" step="1" value={monitorOutputPercent} onValueChange={value => setMonitorOutputPercent(value)} /></label>
             </div>
-          </details>}
-          <div className="mobile-channel-selector" aria-label="Select mixer channel">
+          </details>)}
+          {!desktopLayout && <div className="mobile-channel-selector" aria-label="Select mixer channel">
             <div className="mixer-tile-grid"
               onPointerDownCapture={() => { suppressMixerGridClick.current = false; }}
               onClickCapture={event => {
@@ -5061,42 +5473,129 @@ export default function App() {
                     <span className="channel-tile-state">{muted ? "MUTED" : solo ? "SOLO" : "ACTIVE"}</span>
                   </div>
                   <div className="channel-tile-actions" aria-label={`Channel ${index + 1} mute and solo controls`}>
-                    <button type="button" aria-label={`Channel ${index + 1} ${channel.muted ? "unmute" : "mute"}`} aria-pressed={channel.muted} className={channel.muted ? "tile-toggle tile-mute is-active" : "tile-toggle tile-mute"} onClick={() => updateChannel(index, { muted: !channel.muted })}>M</button>
-                    <button type="button" aria-label={`Channel ${index + 1} ${channel.solo ? "disable solo" : "solo"}`} aria-pressed={channel.solo} className={channel.solo ? "tile-toggle tile-solo is-active" : "tile-toggle tile-solo"} onClick={() => updateChannel(index, { solo: !channel.solo })}>S</button>
+                    <button type="button" disabled={mixerLocked} aria-label={`Channel ${index + 1} ${channel.muted ? "unmute" : "mute"}`} aria-pressed={channel.muted} className={channel.muted ? "tile-toggle tile-mute is-active" : "tile-toggle tile-mute"} onClick={() => updateChannel(index, { muted: !channel.muted })}>M</button>
+                    <button type="button" disabled={mixerLocked} aria-label={`Channel ${index + 1} ${channel.solo ? "disable solo" : "solo"}`} aria-pressed={channel.solo} className={channel.solo ? "tile-toggle tile-solo is-active" : "tile-toggle tile-solo"} onClick={() => updateChannel(index, { solo: !channel.solo })}>S</button>
                   </div>
                 </div>;
               })}
             </div>
-          </div>
-          <div className={`mobile-mixer-editor ${displayedMixerChannel === null ? "is-closed" : selectedMobileMixerChannel === null ? "is-open is-exiting" : "is-open"}`}
-            inert={selectedMobileMixerChannel === null}
+          </div>}
+          <div className={desktopLayout ? "desktop-mixer-bank" : `mobile-mixer-editor ${displayedMixerChannel === null ? "is-closed" : selectedMobileMixerChannel === null ? "is-open is-exiting" : "is-open"}`}
+            inert={!desktopLayout && selectedMobileMixerChannel === null}
             onAnimationEnd={event => {
               if (event.target === event.currentTarget && event.animationName === "mixer-strip-slide-down") setExitingMixerChannel(null);
             }}>
-          {displayedMixerChannel !== null && <>
-          <div className="mixer-scroll"><div className="channel-bank">
+          {(desktopLayout || displayedMixerChannel !== null) && <div className="mixer-scroll" tabIndex={desktopLayout ? 0 : undefined}
+            role={desktopLayout ? "region" : undefined} aria-label={desktopLayout ? "MIDI channel strips" : undefined}><div className="channel-bank">
             {channels.map((channel, index) => {
-              if (channel.channel !== displayedMixerChannel) return null;
-              const liveMix = liveChannelMix?.songKey === songKey && liveChannelMix.channel === channel.channel ? liveChannelMix : null;
-              const volume = channel.volumeOverride ? channel.volume : liveMix?.volume ?? channel.volume;
-              const pan = channel.panOverride ? channel.pan : liveMix?.pan ?? channel.pan;
+              if (!desktopLayout && channel.channel !== displayedMixerChannel) return null;
+              const liveMix = liveChannelMix?.songKey === songKey ? liveChannelMix.values[channel.channel] : null;
+              const volume = channel.volumeOverride ? channel.volume : liveMix?.[0] ?? channel.volume;
+              const pan = channel.panOverride ? channel.pan : liveMix?.[1] ?? channel.pan;
               const forcedOutput = info.midi_loaded && forceMidiOut?.enabled
                 ? detectedPercussionChannels[index] ? forceMidiOut.percussionOutput
                   : detectedBassChannels[index] ? forceMidiOut.bassOutput : null
                 : null;
               const autoPercussion = info.midi_loaded ? detectedPercussionChannels[index] : index === 9;
+              const detectedChannelType = autoPercussion ? "percussion" : "melodic";
+              const channelType = percussionModes[index] === null
+                ? (desktopLayout ? detectedChannelType : "auto")
+                : percussionModes[index] ? "percussion" : "melodic";
               const usesPercussionDefault = (percussionModes[index] ?? autoPercussion) &&
                 (index === 9 || (index === 10 && detectedPercussionChannels[index]));
               const defaultSoundfont = (usesPercussionDefault ? percussionSoundfont : undefined) ?? enabledSoundfonts[0];
+              const defaultSoundfontName = defaultSoundfont?.path.split(/[\\/]/).pop() || "NO SOUNDFONT ENABLED";
+              const soundfontStatus = channelSoundfontStatus[index];
+              const soundfontStatusClass = soundfontStatus.includes("FAILED") ? "is-error"
+                : soundfontStatus.includes("APPLYING") ? "is-pending"
+                : soundfontStatus.includes("UNAVAILABLE") ? "is-warning" : "is-ready";
               const solo = momentarySolo === null ? channel.solo : momentarySolo === channel.channel;
               const muted = channel.muted && momentarySolo !== channel.channel;
               const isSoloDimmed = hasSolo && !solo;
+              const programOverride = instrumentOverrides[index];
+              const midiProgramName = lyrics.channelInstruments[index] || channelName(index);
+              const currentProgramName = programOverride?.enabled
+                ? availableSoundFontPrograms.find(({ program }) => program === programOverride.program)?.name
+                  ?? GM_PROGRAMS[programOverride.program]
+                : midiProgramName;
+              const routingSelectors = <>
+                  <div className="channel-mode-row">
+                    <label htmlFor={`mode-${index}`} className="mobile-hide-control-label">{desktopLayout ? "TYPE" : "CHANNEL MODE"}</label>
+                    <AppSelect condensed marquee disabled={mixerLocked} id={`mode-${index}`}
+                      aria-label={`Channel ${index + 1} type`} value={channelType}
+                      onChange={value => void updateChannelPercussionMode(index, desktopLayout && value === detectedChannelType ? "auto" : value)}>
+                      {!desktopLayout && <option value="auto">AUTO{detectedPercussionChannels[index] ? " · PERCUSSION" : ""}</option>}
+                      <option value="melodic">{desktopLayout ? "MELODY" : "MELODIC"}</option>
+                      <option value="percussion">{desktopLayout ? "DRUMS" : "PERCUSSION"}</option>
+                    </AppSelect>
+                  </div>
+                  <div className="external-midi-row">
+                    <label htmlFor={`midi-out-${index}`} className="mobile-hide-control-label">{desktopLayout ? "MIDI OUT" : "MIDI OUTPUT"}</label>
+                    {forcedOutput ? <button type="button" id={`midi-out-${index}`} className="btn forced-midi-route"
+                      disabled={forceMidiOutBusy || mixerLocked}
+                      onClick={() => void promptDisableForceMidiOut()}>
+                      <MarqueeLabel text={`${midiOutputDevices.find(device => device.id === forcedOutput)?.name ?? "Saved port unavailable"} (Forced)`} />
+                    </button> : <AppSelect condensed marquee id={`midi-out-${index}`} aria-label={`Channel ${index + 1} external MIDI output`} disabled={mixerLocked || !info.initialized || !info.midi_loaded} value={channel.externalMidiOutput ?? ""} onChange={value => updateChannel(index, { externalMidiOutput: value || null })}>
+                      <option value="">{desktopLayout ? "INTERNAL" : "INTERNAL · FLUIDSYNTH"}</option>
+                      {channel.externalMidiOutput && !midiOutputDevices.some(device => device.id === channel.externalMidiOutput) &&
+                        <option value={channel.externalMidiOutput} disabled>Internal · Saved port unavailable</option>}
+                      {midiOutputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
+                    </AppSelect>}
+                  </div>
+              </>;
+              const routing = <>
+                  <div className="channel-name channel-program-select" title={desktopLayout || programOverride?.enabled ? currentProgramName : `AUTO - ${midiProgramName}`}>
+                    <AppSelect
+                      condensed marquee
+                      aria-label={`Channel ${index + 1} program`}
+                      disabled={mixerLocked}
+                      displayLabel={desktopLayout ? currentProgramName : undefined}
+                      value={programOverride?.enabled ? String(programOverride.program) : "auto"}
+                      onChange={value => value === "auto"
+                        ? void updateChannelInstrumentOverride(index, false, programOverride?.program ?? 0)
+                        : void updateChannelInstrumentOverride(index, true, Number(value))}
+                    >
+                      <option value="auto">{desktopLayout ? "Follow MIDI" : `AUTO - ${midiProgramName}`}</option>
+                      {availableSoundFontPrograms.filter(({ program }) => Number.isInteger(program) && program >= 0 && program <= 127).map(({ name, program }) => <option key={program} value={program}>{name}</option>)}
+                    </AppSelect>
+                  </div>
+                  <div className="channel-sf-row">
+                    <AppSelect condensed marquee disabled={mixerLocked} aria-label={`Channel ${index + 1} SoundFont`} value={channelSoundfonts[index] ?? PRIORITY_DEFAULT} onChange={value => void updateChannelSoundfont(index, value)}>
+                      <option value={PRIORITY_DEFAULT}>{desktopLayout ? defaultSoundfontName : `DEFAULT · ${defaultSoundfontName}`}</option>
+                      {soundfonts.map(sf => <option key={sf.path} value={sf.path} disabled={sf.id === null}>P{sf.priority} · {sf.path.split(/[\\/]/).pop()}{sf.id === null ? " (OFF)" : ""}</option>)}
+                    </AppSelect>
+                    {(!desktopLayout || soundfontStatusClass !== "is-ready") &&
+                      <small className={`channel-sf-status ${soundfontStatusClass}`}>{soundfontStatus}</small>}
+                  </div>
+                  {desktopLayout ? <div className="desktop-compact-routing">{routingSelectors}</div> : routingSelectors}
+              </>;
+              const sends = <>
+                  <div className="reverb-send-group mobile-fader-row"><label htmlFor={`reverb-${index}`}>REVERB <b>{channel.reverbDepth}%</b></label><GuardedRange disabled={mixerLocked} id={`reverb-${index}`} aria-label={`${channelName(index)} reverb depth`} min="0" max="100" step="1" value={channel.reverbDepth} style={{ "--range-progress": `${channel.reverbDepth}%` } as CSSProperties} onValueChange={value => updateChannel(index, { reverbDepth: value })} /><div className="reverb-send-note">CHANNEL REVERB SEND</div></div>
+                  {advancedAudio && <div className="monitor-send-group mobile-fader-row"><label htmlFor={`monitor-send-${index}`}>MON OUT <b>{channel.monitorSend}%</b></label><GuardedRange disabled={mixerLocked} id={`monitor-send-${index}`} aria-label={`${channelName(index)} monitor send`} min="0" max="100" step="1" value={channel.monitorSend} style={{ "--range-progress": `${channel.monitorSend}%` } as CSSProperties} onValueChange={value => updateChannel(index, { monitorSend: value })} /><div className="monitor-send-note">HEADPHONES · LIVE SEND</div></div>}
+              </>;
+              const level = <>
+                  <ChannelPeakMeters channel={index} advanced={advancedAudio} mainMuted={muted || isSoloDimmed} labelled={!desktopLayout} />
+                  <div className="meter-volume-row">
+                    <div className="fader-group mobile-fader-row">
+                      <label htmlFor={`vol-${index}`}>{desktopLayout ? "VOL" : "VOLUME"} <b>{volume}</b></label>
+                      <div className="fader-well"><GuardedRange disabled={mixerLocked} id={`vol-${index}`} aria-label={`${channelName(index)} volume`} min="0" max="127" value={volume} style={{ "--range-progress": `${(volume / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { volume: value })} /></div>
+                    </div>
+                  </div>
+              </>;
+              const panReadout = pan === 64 ? "C" : pan < 64 ? `L${64 - pan}` : `R${pan - 64}`;
+              const panControl = <div className="pan-group mobile-fader-row">
+                <label htmlFor={`pan-${index}`}>PAN <b>{panReadout}</b></label>
+                <GuardedRange disabled={mixerLocked} id={`pan-${index}`} min="0" max="127" value={pan}
+                  style={{ "--range-progress": `${(pan / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { pan: value })} />
+                <div className="pan-ends"><span>L</span><span>R</span></div>
+              </div>;
               return (
                 <article
-                  className={`channel-strip ${muted || isSoloDimmed ? "strip-muted" : ""} ${solo ? "strip-solo" : ""} mobile-channel-active`}
+                  className={`channel-strip ${muted || isSoloDimmed ? "strip-muted" : ""} ${solo ? "strip-solo" : ""}${desktopLayout ? "" : " mobile-channel-active"}`}
+                  aria-label={`Channel ${index + 1}`}
                   key={channel.channel}
                   onTouchStart={e => { const t = e.touches[0]; mobileStripTouchStartRef.current = { x: t.clientX, y: t.clientY }; }}
-                  onTouchEnd={e => { const start = mobileStripTouchStartRef.current; mobileStripTouchStartRef.current = null; if (androidLandscape || !start) return; const t = e.changedTouches[0]; const dy = t.clientY - start.y; const dx = t.clientX - start.x; if (dy > 65 && Math.abs(dy) > Math.abs(dx) * 1.25) closeMixerChannel(); }}
+                  onTouchEnd={e => { const start = mobileStripTouchStartRef.current; mobileStripTouchStartRef.current = null; if (desktopLayout || androidLandscape || !start) return; const t = e.changedTouches[0]; const dy = t.clientY - start.y; const dx = t.clientX - start.x; if (dy > 65 && Math.abs(dy) > Math.abs(dx) * 1.25) closeMixerChannel(); }}
                 >
                   <div className="strip-top">
                     <span className="channel-number">
@@ -5104,84 +5603,67 @@ export default function App() {
                     </span>
                     <MidiOutIndicator channel={index} />
                     <div className="channel-strip-toggles" role="group" aria-label={`Channel ${index + 1} strip controls`}>
-                      <button type="button" className={`toggle${channel.muted ? " active-mute" : ""}`} aria-label={`Mute channel ${index + 1}`} aria-pressed={channel.muted} onClick={() => updateChannel(index, { muted: !channel.muted })}>M</button>
-                      <button type="button" className={`toggle${channel.solo ? " active-solo" : ""}`} aria-label={`Solo channel ${index + 1}`} aria-pressed={channel.solo} onClick={() => updateChannel(index, { solo: !channel.solo })}>S</button>
-                      <button type="button" className="toggle channel-eq-launch" aria-haspopup="dialog"
-                        aria-label={`EQ settings for channel ${index + 1}`} onClick={() => setEqChannelIndex(index)}>EQ</button>
+                      <button type="button" disabled={mixerLocked} className={`toggle${channel.muted ? " active-mute" : ""}`} aria-label={`Mute channel ${index + 1}`} aria-pressed={channel.muted} onClick={() => updateChannel(index, { muted: !channel.muted })}>M</button>
+                      <button type="button" disabled={mixerLocked} className={`toggle${channel.solo ? " active-solo" : ""}`} aria-label={`Solo channel ${index + 1}`} aria-pressed={channel.solo} onClick={() => updateChannel(index, { solo: !channel.solo })}>S</button>
+                      {desktopLayout ? <ChannelTileEq channel={index} gains={channel.eq} onOpen={origin => {
+                        eqZoomOrigin.current = origin;
+                        setEqChannelIndex(index);
+                      }} /> : <button type="button" className="toggle channel-eq-launch" aria-haspopup="dialog"
+                        aria-label={`EQ settings for channel ${index + 1}`} onClick={() => setEqChannelIndex(index)}>EQ</button>}
                     </div>
                   </div>
-                  <div className="channel-name channel-program-select" title={instrumentOverrides[index]?.enabled ? GM_PROGRAMS[instrumentOverrides[index].program] : `AUTO - ${lyrics.channelInstruments[index] || channelName(index)}`}>
-                    <AppSelect
-                      condensed marquee
-                      aria-label={`Channel ${index + 1} program`}
-                      value={instrumentOverrides[index]?.enabled ? String(instrumentOverrides[index].program) : "auto"}
-                      onChange={value => value === "auto"
-                        ? void updateChannelInstrumentOverride(index, false, instrumentOverrides[index]?.program ?? 0)
-                        : void updateChannelInstrumentOverride(index, true, Number(value))}
-                    >
-                      <option value="auto">AUTO - {lyrics.channelInstruments[index] || channelName(index)}</option>
-                      {availableSoundFontPrograms.filter(({ program }) => Number.isInteger(program) && program >= 0 && program <= 127).map(({ name, program }) => <option key={program} value={program}>{name}</option>)}
-                    </AppSelect>
-                  </div>
-                  <div className="channel-sf-row">
-                    <AppSelect condensed marquee aria-label={`Channel ${index + 1} SoundFont`} value={channelSoundfonts[index] ?? PRIORITY_DEFAULT} onChange={value => void updateChannelSoundfont(index, value)}>
-                      <option value={PRIORITY_DEFAULT}>{defaultSoundfont ? `DEFAULT · ${defaultSoundfont.path.split(/[\\/]/).pop()}` : "DEFAULT · NO SOUNDFONT ENABLED"}</option>
-                      {soundfonts.map(sf => <option key={sf.path} value={sf.path} disabled={sf.id === null}>P{sf.priority} · {sf.path.split(/[\\/]/).pop()}{sf.id === null ? " (OFF)" : ""}</option>)}
-                    </AppSelect>
-                    <small className={`channel-sf-status ${channelSoundfontStatus[index].includes("FAILED") ? "is-error" : channelSoundfontStatus[index].includes("APPLYING") ? "is-pending" : channelSoundfontStatus[index].includes("UNAVAILABLE") ? "is-warning" : "is-ready"}`}>{channelSoundfontStatus[index]}</small>
-                  </div>
-                  <div className="channel-mode-row">
-                    <label htmlFor={`mode-${index}`} className="mobile-hide-control-label">CHANNEL MODE</label>
-                    <AppSelect condensed marquee id={`mode-${index}`} aria-label={`Channel ${index + 1} mode`} value={percussionModes[index] === null ? "auto" : percussionModes[index] ? "percussion" : "melodic"} onChange={value => void updateChannelPercussionMode(index, value)}>
-                      <option value="auto">AUTO{detectedPercussionChannels[index] ? " · PERCUSSION" : ""}</option>
-                      <option value="melodic">MELODIC</option>
-                      <option value="percussion">PERCUSSION</option>
-                    </AppSelect>
-                  </div>
-                  <div className="external-midi-row">
-                    <label htmlFor={`midi-out-${index}`} className="mobile-hide-control-label">MIDI OUTPUT</label>
-                    {forcedOutput ? <button type="button" id={`midi-out-${index}`} className="btn forced-midi-route"
-                      disabled={forceMidiOutBusy}
-                      onClick={() => void promptDisableForceMidiOut()}>
-                      <MarqueeLabel text={`${midiOutputDevices.find(device => device.id === forcedOutput)?.name ?? "Saved port unavailable"} (Forced)`} />
-                    </button> : <AppSelect condensed marquee id={`midi-out-${index}`} aria-label={`Channel ${index + 1} external MIDI output`} disabled={!info.initialized || !info.midi_loaded} value={channel.externalMidiOutput ?? ""} onChange={value => updateChannel(index, { externalMidiOutput: value || null })}>
-                      <option value="">INTERNAL · FLUIDSYNTH</option>
-                      {channel.externalMidiOutput && !midiOutputDevices.some(device => device.id === channel.externalMidiOutput) &&
-                        <option value={channel.externalMidiOutput} disabled>Internal · Saved port unavailable</option>}
-                      {midiOutputDevices.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}
-                    </AppSelect>}
-                  </div>
-                  <ChannelPeakMeters channel={index} advanced={advancedAudio} mainMuted={muted || isSoloDimmed} labelled />
-                  <div className="meter-volume-row">
-                    <div className="fader-group mobile-fader-row">
-                      <label htmlFor={`vol-${index}`}>VOLUME <b>{volume}</b></label>
-                      <div className="fader-well"><GuardedRange id={`vol-${index}`} aria-label={`${channelName(index)} volume`} min="0" max="127" value={volume} style={{ "--range-progress": `${(volume / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { volume: value })} /></div>
+                  {desktopLayout && <>
+                    <div className="desktop-strip-performance">
+                      <div className="desktop-strip-level">
+                        <span className="desktop-strip-instrument" title={currentProgramName}>
+                          {currentProgramName}
+                        </span>
+                        {level}
+                      </div>
+                      <div className="desktop-strip-sends">
+                        <StripKnob caption="PAN" label={`Channel ${index + 1} pan`} value={pan}
+                          readout={panReadout} max={127} neutral={64} disabled={mixerLocked}
+                          onChange={value => updateChannel(index, { pan: value })} />
+                        <StripKnob caption="REV" label={`Channel ${index + 1} reverb`} value={channel.reverbDepth}
+                          readout={`${channel.reverbDepth}%`} max={100} disabled={mixerLocked}
+                          onChange={value => updateChannel(index, { reverbDepth: value })} />
+                        {advancedAudio && <StripKnob caption="MON" label={`Channel ${index + 1} monitor out`} value={channel.monitorSend}
+                          readout={`${channel.monitorSend}%`} max={100} disabled={mixerLocked}
+                          onChange={value => updateChannel(index, { monitorSend: value })} />}
+                      </div>
                     </div>
-                  </div>
-                  <div className="mobile-volume-control" aria-label={`Channel ${index + 1} volume control`}>
+                    {routing}
+                  </>}
+                  {!desktopLayout && routing}
+                  {!desktopLayout && level}
+                  {!desktopLayout && <div className="mobile-volume-control" aria-label={`Channel ${index + 1} volume control`}>
                     <label htmlFor={`mobile-vol-${index}`}>VOLUME <b>{volume}</b></label>
-                    <GuardedRange id={`mobile-vol-${index}`} aria-label={`${channelName(index)} volume`} min="0" max="127" value={volume} style={{ "--range-progress": `${(volume / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { volume: value })} />
-                  </div>
-                  <div className="pan-group mobile-fader-row"><label htmlFor={`pan-${index}`}>PAN <b>{pan === 64 ? "C" : pan < 64 ? `L${64 - pan}` : `R${pan - 64}`}</b></label><GuardedRange id={`pan-${index}`} min="0" max="127" value={pan} style={{ "--range-progress": `${(pan / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { pan: value })} /><div className="pan-ends"><span>L</span><span>R</span></div></div>
-                  <div className="reverb-send-group mobile-fader-row"><label htmlFor={`reverb-${index}`}>REVERB <b>{channel.reverbDepth}%</b></label><GuardedRange id={`reverb-${index}`} aria-label={`${channelName(index)} reverb depth`} min="0" max="100" step="1" value={channel.reverbDepth} style={{ "--range-progress": `${channel.reverbDepth}%` } as CSSProperties} onValueChange={value => updateChannel(index, { reverbDepth: value })} /><div className="reverb-send-note">CHANNEL REVERB SEND</div></div>
-                  {advancedAudio && <div className="monitor-send-group mobile-fader-row"><label htmlFor={`monitor-send-${index}`}>MON OUT <b>{channel.monitorSend}%</b></label><GuardedRange id={`monitor-send-${index}`} aria-label={`${channelName(index)} monitor send`} min="0" max="100" step="1" value={channel.monitorSend} style={{ "--range-progress": `${channel.monitorSend}%` } as CSSProperties} onValueChange={value => updateChannel(index, { monitorSend: value })} /><div className="monitor-send-note">HEADPHONES · LIVE SEND</div></div>}
+                    <GuardedRange disabled={mixerLocked} id={`mobile-vol-${index}`} aria-label={`${channelName(index)} volume`} min="0" max="127" value={volume} style={{ "--range-progress": `${(volume / 127) * 100}%` } as CSSProperties} onValueChange={value => updateChannel(index, { volume: value })} />
+                  </div>}
+                  {!desktopLayout && <>{panControl}{sends}</>}
                 </article>
               );
             })}
           </div>
-        </div>
-          </>}
+        </div>}
           </div>
         </div>
       </section>
+      {sectionLyricsVisible && <div ref={sectionLyricSlot} className="section-docked-lyrics" aria-live="off" />}
+      {sectionLyricsVisible && sectionLyricsDocked && activeNavigationSection &&
+        <button type="button" className="section-lyrics-return" aria-label="Return to main lyrics"
+          onClick={() => navigateCompactSection(activeNavigationSection)} />}
 
-      <footer ref={playbackDockRef} className="playback-dock player-transport" aria-label="Playback controls">
+      <footer ref={playbackDockRef} className={`playback-dock player-transport ${playbackDockStatus}`} aria-label="Playback controls">
+        <div className="lyrics-progress dock-song-progress" hidden={!info.midi_loaded} aria-hidden="true">
+          <span ref={dockProgressRef} style={{ transform: `scaleX(${progress / 100})` }} />
+        </div>
         <div className="dock-transport">
           <button data-icon-only type="button" className="play-btn" aria-label="Play" disabled={busy || !info.midi_loaded || lyrics.playing} title="Play (Ctrl+Space)" onClick={() => void togglePlayback()}><Icon name="play" /></button>
           <button data-icon-only type="button" className="stop-btn" aria-label="Stop" disabled={busy || stopping || !info.midi_loaded || !lyrics.playing} title="Stop (Ctrl+Space)" onClick={() => void togglePlayback()}><Icon name="square" /></button>
           <button data-icon-only type="button" className="next-btn" aria-label="Next song" disabled={busy || advancing || !nextSong} onClick={() => void advanceSong(true)}><Icon name="skip-forward" /></button>
         </div>
-        <button type="button" className="panic-button dock-panic-button" onClick={() => void panicMidi()} title="Panic MIDI ? Ctrl+P">Panic</button>
+        {!panicInPlayerControls && <button type="button" className="panic-button dock-panic-button" onClick={() => void panicMidi()} title="Panic MIDI (Ctrl+P)">Panic</button>}
         <div className="dock-chord-display">
           <small>Chord</small>
           <strong>{currentChord ? chordNameAt(currentChord) : "?"}</strong>
@@ -5191,13 +5673,18 @@ export default function App() {
         {advancedAudio && !isLandscape && <div className="dock-metronome-control">{metronomeControl}</div>}
         <div className="dock-stepper dock-transpose-stepper"><small>KEY</small>{transposeStepper}</div>
         <div className="landscape-dock-sliders">{bottomDockSliders}</div>
-        {!window.GNSynthAndroid && <span className="desktop-dock-status system-message-text" role="status" title={engineError || message}>{engineError || message}</span>}
+        {desktopLayout && <span className="desktop-dock-status system-message-text" role="status" title={engineError || message}>{engineError || message}</span>}
       </footer>
       {toastMessages.length > 0 && <div className="app-toast-stack" aria-live="polite" aria-relevant="additions text">{toastMessages.map(toast => <div key={toast.id} className={`app-toast ${/failed|could not|error|no \.mid|no loaded|contains bank|not found|not available|unavailable|cannot change|program change failed/i.test(toast.text) ? "app-toast-error" : ""}`} role="status">{busy && /opening|scanning/i.test(toast.text) && <span className="app-toast-spinner"/>}{toast.text}</div>)}</div>}
-      <div className={`queue-modal-overlay ${queueOpen ? "is-open" : ""}`} aria-hidden={!queueOpen} inert={!queueOpen} onPointerDown={e => { if (e.target === e.currentTarget) setQueueOpen(false); }}>
+      <div className={`queue-modal-overlay ${queueOpen ? "is-open" : ""}`} data-section-slide={sectionSlideDirection("queue")} aria-hidden={!queueOpen} inert={!queueOpen} onClick={e => { if (e.target === e.currentTarget) setQueueOpen(false); }}>
         <section id="song-queue" className="queue-modal" role={panelsBelowNavigation ? "region" : "dialog"} aria-modal={panelsBelowNavigation ? undefined : true} aria-label="Song queue">
-          <header className="queue-modal-header"><div><h2>Queue <span>{songQueue.length}</span></h2></div><button data-icon-only type="button" className="queue-close" aria-label="Close queue" onClick={() => setQueueOpen(false)}><Icon name="x" /></button></header>
-          <div className="queue-modal-note">Queued songs play before your saved playlist. Queue clears as songs are played.</div>
+          <header className="queue-modal-header">
+            <h2>Queue <span>{songQueue.length}</span></h2>
+            <div className="queue-header-actions">
+              <button type="button" className="queue-clear" disabled={songQueue.length === 0} onClick={() => setSongQueue([])}><Icon name="trash-2" /> Clear Queue</button>
+              <button data-icon-only type="button" className="queue-close" aria-label="Close queue" onClick={() => setQueueOpen(false)}><Icon name="x" /></button>
+            </div>
+          </header>
           <div ref={queueListRef} className="queue-track-list" onPointerMove={e => moveQueueDragAt(e.clientY)} onPointerUp={finishQueueDrag} onPointerCancel={finishQueueDrag}>
             {queueContentVisible && songQueue.map((path, index) => {
               const song = songsByPath.get(path);
@@ -5211,12 +5698,11 @@ export default function App() {
             })}
             {songQueue.length === 0 && <div className="queue-empty">Your temporary queue is empty.</div>}
           </div>
-          <footer className="queue-modal-footer"><button type="button" className="queue-clear" disabled={songQueue.length === 0} onClick={() => setSongQueue([])}><Icon name="trash-2" /> CLEAR QUEUE</button><button type="button" className="queue-done" onClick={() => setQueueOpen(false)}><Icon name="check" /> DONE</button></footer>
         </section>
       </div>
 
       <button className={`mobile-drawer-scrim ${drawerScrim ? "is-visible" : ""}`} data-drawer={drawerScrim ?? undefined} aria-label="Close menu" aria-hidden={!drawerScrim} tabIndex={drawerScrim ? 0 : -1} onClick={() => setMobileDrawer(null)} />
-      <section id="player-controls-panel" className={`mobile-controls-panel ${mobileDrawer === "controls" ? "mobile-drawer-visible" : ""}`} aria-labelledby="player-controls-title" inert={mobileDrawer !== "controls"}>
+      <section id="player-controls-panel" className={`mobile-controls-panel ${mobileDrawer === "controls" || runningSectionSlide?.from === "controls" ? "mobile-drawer-visible" : ""}`} data-section-slide={sectionSlideDirection("controls")} aria-labelledby="player-controls-title" inert={mobileDrawer !== "controls"}>
         <header className="mobile-panel-heading">
           <h2 id="player-controls-title">Player Controls</h2>
           <button data-icon-only={isLandscape ? true : undefined} type="button" className="btn player-controls-preferences"
@@ -5231,6 +5717,8 @@ export default function App() {
             <div className="player-control-steppers">
               <div className="player-control-stepper" role="group" aria-label="Tempo"><span>Tempo <small>BPM</small></span>{tempoStepper}</div>
               <div className="player-control-stepper" role="group" aria-label="Key"><span>Key</span>{transposeStepper}</div>
+              {panicInPlayerControls && <button type="button" className="panic-button player-control-panic"
+                onClick={() => void panicMidi()} title="Panic MIDI (Ctrl+P)">Panic</button>}
             </div>
           </section>
           <section className="player-control-group" aria-labelledby="player-control-audio">
@@ -5249,7 +5737,7 @@ export default function App() {
           </section>}
         </div>
       </section>
-      {window.GNSynthAndroid && <footer className="status-console" role="status" aria-live="polite">
+      {!desktopLayout && <footer className="status-console" role="status" aria-live="polite">
         <div className="system-brand-lockup"><img className="brand-mark app-logo" src={logo} alt="" /><strong>GNSynth</strong></div>
         <div className="system-message-area">
           <span className="system-message-text" title={engineError || message}>{engineError || message}</span>
@@ -5267,6 +5755,8 @@ export default function App() {
       </>}
       {namePromptOpen && !startupSplashVisible &&
         <UserNamePrompt onSave={saveUserName} onSkip={() => setNamePromptOpen(false)} />}
+      {updateDownloadControls && (!preferencesOpen || preferencesTab !== "general") &&
+        <aside className="update-download-banner" aria-label="App update">{updateDownloadControls}</aside>}
       {eqChannelIndex !== null && eqChannel && <dialog ref={eqDialogRef} className="preferences-qr-dialog channel-eq-dialog"
         aria-labelledby="channel-eq-title" onClose={() => setEqChannelIndex(null)}
         onCancel={event => { event.preventDefault(); closeChannelEq(); }}
@@ -5282,7 +5772,7 @@ export default function App() {
             <ChannelPeakMeters channel={eqChannel.channel} advanced={advancedAudio} mainMuted={eqMainMuted} labelled />
           </div>
           <div className="channel-eq-bands">
-            {channelEqBands.map((band, bandIndex) => <EqKnob key={band} band={band} gain={eqChannel.eq[bandIndex]}
+            {channelEqBands.map((band, bandIndex) => <EqKnob disabled={mixerLocked} key={band} band={band} gain={eqChannel.eq[bandIndex]}
               onChange={value => setChannels(current => {
                 const channel = current[eqChannelIndex];
                 if (channel.eq[bandIndex] === value) return current;
@@ -5293,12 +5783,12 @@ export default function App() {
           </div>
           <footer className="channel-eq-footer">
             <div className="channel-eq-output-actions" role="group" aria-label="Channel playback">
-              <button type="button" className="btn channel-eq-mute" aria-pressed={eqChannel.muted}
+              <button type="button" disabled={mixerLocked} className="btn channel-eq-mute" aria-pressed={eqChannel.muted}
                 onClick={() => updateChannel(eqChannelIndex, { muted: !eqChannel.muted })}>Mute</button>
-              <button type="button" className="btn channel-eq-solo" aria-pressed={eqChannel.solo}
+              <button type="button" disabled={mixerLocked} className="btn channel-eq-solo" aria-pressed={eqChannel.solo}
                 onClick={() => updateChannel(eqChannelIndex, { solo: !eqChannel.solo })}>Solo</button>
             </div>
-            <button type="button" className="btn" disabled={eqChannel.eq.every(gain => gain === 0)}
+            <button type="button" className="btn" disabled={mixerLocked || eqChannel.eq.every(gain => gain === 0)}
               onClick={() => updateChannel(eqChannelIndex, { eq: [0, 0, 0] })}>Reset EQ</button>
           </footer>
         </div>

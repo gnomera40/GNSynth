@@ -1831,7 +1831,7 @@ impl FluidSynthEngine {
             let metronome_beat_number = Arc::new(AtomicU32::new(1));
             let metronome_beats_per_bar = Arc::new(AtomicU32::new(4));
             let metronome_enabled = Arc::new(AtomicBool::new(false));
-            let metronome_volume = Arc::new(AtomicU32::new(0.65f32.to_bits()));
+            let metronome_volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
             // A missing Main selection keeps the internal render clock alive on
             // Windows' default endpoint but outputs silence to that endpoint.
             let main_output_enabled = Arc::new(AtomicBool::new(
