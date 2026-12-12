@@ -1,6 +1,6 @@
 [package]
 name = "pixel-synth"
-version = "1.4.0"
+version = "1.4.1"
 description = "Pixel Synth desktop MIDI synthesizer"
 authors = ["Pixel Synth"]
 edition = "2021"
@@ -33,3 +33,10 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 jni = "0.21"
 oboe = { version = "0.6", features = ["java-interface"] }
+
+# PBKDF2 is generic and its hot loop is compiled into the calling crate.
+[profile.dev.package.pixel-synth]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 3

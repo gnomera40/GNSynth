@@ -316,6 +316,7 @@ declare global {
   interface Window {
     GNSynthAndroid?: Record<AndroidRequestMethod, (callbackId: string) => void> & AndroidVirtualMidiBridge & AndroidDisplayBridge & AndroidAlphaDiagnosticsBridge & {
       cancelStarterLibraryDownload: () => void;
+      getStarterDownloadPercent?: () => number;
       releasePlaylistMidiFiles: () => void;
       installUpdate: (callbackId: string, tag: string, assetId: number, size: number, digest: string) => void;
       cancelAppUpdate?: (callbackId: string) => boolean;
@@ -1323,7 +1324,9 @@ export default function App() {
   const [startupLoading, setStartupLoading] = useState(true);
   const [startupSplashVisible, setStartupSplashVisible] = useState(true);
   const [starterLibraryInstalled, setStarterLibraryInstalled] = useState<boolean | null>(null);
-  const [starterLibraryProgress, setStarterLibraryProgress] = useState(0);
+  const [starterLibraryProgress, setStarterLibraryProgress] = useState(
+    () => window.GNSynthAndroid?.getStarterDownloadPercent?.() ?? -1
+  );
   const [starterLibraryPhase, setStarterLibraryPhase] = useState<"idle" | "downloading" | "cancelling" | "indexing">("idle");
   const [starterLibraryStatus, setStarterLibraryStatus] = useState("");
   const starterLibraryDownloadInProgress = useRef(false);
@@ -1332,13 +1335,13 @@ export default function App() {
   const downloadStarterLibrary = useCallback(async () => {
     if (starterLibraryDownloadInProgress.current) return;
     starterLibraryDownloadInProgress.current = true;
-    setStarterLibraryProgress(0);
+    setStarterLibraryProgress(Math.max(0, window.GNSynthAndroid?.getStarterDownloadPercent?.() ?? 0));
     setStarterLibraryStatus("");
     setStarterLibraryPhase("downloading");
     try {
       const archivePath = await requestAndroidPicker("downloadStarterLibrary");
       if (!archivePath) {
-        setStarterLibraryStatus("Download cancelled.");
+        setStarterLibraryStatus("");
         return;
       }
       setStarterLibraryPhase("indexing");
@@ -1353,6 +1356,7 @@ export default function App() {
       showToast("Could not install the starter MIDI library.");
     } finally {
       starterLibraryDownloadInProgress.current = false;
+      setStarterLibraryProgress(window.GNSynthAndroid?.getStarterDownloadPercent?.() ?? -1);
       setStarterLibraryPhase("idle");
     }
   }, [showToast]);
@@ -1453,12 +1457,15 @@ export default function App() {
       setUpdating(false);
     }
   }, []);
+  const updatePercent = updateDownload && updateDownload.total > 0
+    ? Math.floor(updateDownload.received / updateDownload.total * 100) : 0;
   const updateDownloadControls = updateDownload && <div className="update-download-progress">
     <div className="update-download-meter">
       <label htmlFor="app-update-progress">{updateDownload.cancelling ? "Cancelling update…"
         : updateDownload.received >= updateDownload.total ? "Verifying update…"
-        : `Downloading update · ${Math.floor(updateDownload.received / updateDownload.total * 100)}%`}</label>
+        : `Downloading update · ${updatePercent}%`}</label>
       <progress id="app-update-progress" max={updateDownload.total} value={updateDownload.received} />
+      <small>{(updateDownload.received / 1_000_000).toFixed(1)} of {(updateDownload.total / 1_000_000).toFixed(1)} MB</small>
     </div>
     <button type="button" className="btn" disabled={updateDownload.cancelling} onClick={() => {
       if (window.GNSynthAndroid?.cancelAppUpdate?.(updateDownload.id)) {
@@ -2210,7 +2217,29 @@ export default function App() {
   const playlistOrderRef = useRef<string[]>([]);
   const [playlistDurations, setPlaylistDurations] = useState<Record<string, number>>({});
   const [playlistAutoplay, setPlaylistAutoplay] = useState(false);
-  const [confirmDialog, setConfirmDialog] = useState<{title:string;message:string;confirmLabel?:string;action:()=>Promise<void>}|null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{title:string;message:string;confirmLabel?:string;action:()=>Promise<void>;accessId?:string}|null>(null);
+  const accessId = confirmDialog?.accessId;
+  useEffect(() => {
+    if (!accessId) return;
+    const timeout = window.setTimeout(() => {
+      setConfirmDialog(dialog => dialog?.accessId === accessId ? null : dialog);
+    }, 90000);
+    return () => window.clearTimeout(timeout);
+  }, [accessId]);
+
+  const requestWebAccess = useEffectEvent(async (id: string, code: string, address: string) => {
+    if (confirmDialog) {
+      await invoke("decide_web_access", { id, approved: false });
+      return;
+    }
+    setConfirmDialog({
+      accessId: id,
+      title: "Allow web controls?",
+      message: `Device ${address} requests control of playback. Approve only if the browser shows code ${code}. Access lasts up to 12 hours.`,
+      confirmLabel: "APPROVE",
+      action: () => invoke<void>("decide_web_access", { id, approved: true }),
+    });
+  });
   function dismissConfirmation(confirmed = false) {
     if (!confirmDialog) return;
     const pending = confirmDialog;
@@ -2218,6 +2247,10 @@ export default function App() {
       setConfirmDialog(current => current === pending ? null : current);
       confirmOverlayRef.current?.removeAttribute("data-motion-closing");
       if (confirmed) void pending.action().catch(error => setMessage(`Action failed: ${String(error)}`));
+      else if (pending.accessId) {
+        void invoke("decide_web_access", { id: pending.accessId, approved: false })
+          .catch(error => setMessage(String(error)));
+      }
     });
   }
   const [playbackProfileReady, setPlaybackProfileReady] = useState(false);
@@ -2791,6 +2824,19 @@ export default function App() {
   const playlistIndex = playlistSongs.indexOf(songKey);
   const nextPlaylistSong = playlistIndex >= 0 ? playlistSongs[playlistIndex + 1] : undefined;
   const nextSong = songQueue[0] ?? nextPlaylistSong;
+  const nextIndex = nextSong ? playlistSongs.indexOf(nextSong) : -1;
+  const laterSong = songQueue[1] ?? (nextIndex >= 0 ? playlistSongs[nextIndex + 1] : undefined);
+  const playlistCount = !songQueue.length && playlistIndex >= 0 ? playlistSongs.length : null;
+  const nextTitle = nextSong ? songTitleForPath(nextSong) : "";
+  const laterTitle = laterSong ? songTitleForPath(laterSong) : "";
+
+  useEffect(() => {
+    if (serverUrl) {
+      void invoke("set_lan_upcoming", { titles: [nextTitle, laterTitle], playlistCount, queue: songQueue.map(songTitleForPath) })
+        .catch(error => setMessage(String(error)));
+    }
+  }, [serverUrl, nextTitle, laterTitle, playlistCount, songQueue, songsByPath]);
+
 
   async function advanceSong(startPlaylistSong: boolean) {
     if (!nextSong || busy || advancingRef.current) return;
@@ -3686,8 +3732,30 @@ export default function App() {
 
   // Keep LAN song selection on the exact same load path as the desktop LOAD
   // button, while always using the latest React state snapshot.
-  const remoteLoadRef = useRef<(path: string) => Promise<boolean>>(loadLibrarySong);
-  remoteLoadRef.current = loadLibrarySong;
+  const requestRemotePlayback = useEffectEvent(async (action: "play" | "play_song" | "load", path?: string, wasPlaying?: boolean) => {
+    if (busy || stoppingRef.current || confirmDialog) return;
+    const target = action === "play" ? undefined : path;
+    if (action !== "play" && !target) return;
+    const run = async () => {
+      if (target && !await loadLibrarySong(target)) return;
+      if (action === "load") return;
+      await invoke("play_midi");
+      setPlaybackStopped(false);
+      setMessage("Remote playback started.");
+    };
+    if (!wasPlaying && !lyrics.playing && !dockWasPlayingRef.current) {
+      await run();
+      return;
+    }
+    const verb = action === "load" ? "load" : "play";
+    const request = target ? `${verb} “${songTitleForPath(target)}”` : "restart the current song";
+    setConfirmDialog(current => current ?? {
+      title: "Web playback request",
+      message: `A song is playing. Allow the web controller to ${request}?`,
+      confirmLabel: target ? (action === "load" ? "STOP & LOAD" : "STOP & PLAY") : "RESTART",
+      action: run,
+    });
+  });
 
   async function changeTempo(value: number) {
     const next = Math.min(300, Math.max(30, Number.isFinite(value) ? Math.round(value) : 120));
@@ -4079,24 +4147,22 @@ export default function App() {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let active = true;
-    void listen<{ action: string; value?: number; path?: string }>("lan-control", async event => {
+    void listen<{ action: string; value?: number; path?: string; wasPlaying?: boolean; id?: string; code?: string; address?: string }>("lan-control", async event => {
       const { action, value, path } = event.payload;
       try {
-        if (action === "play") { await invoke("play_midi"); setMessage("Remote playback started."); }
-        else if (action === "stop") { await stopPlayback(); }
-        else if (action === "load" && path) { await remoteLoadRef.current(path); }
-        else if (action === "play_song" && path) {
-          if (await remoteLoadRef.current(path)) {
-            await invoke("play_midi");
-            setPlaybackStopped(false);
-            setMessage("Remote playback started.");
-          }
+        if (action === "request_access" && event.payload.id && event.payload.code) {
+          await requestWebAccess(event.payload.id, event.payload.code, event.payload.address || "on the local network");
         }
+        else if (action === "cancel_access") {
+          setConfirmDialog(dialog => dialog?.accessId && dialog.accessId === event.payload.id ? null : dialog);
+        }
+        else if (action === "play" || action === "play_song" || action === "load") {
+          await requestRemotePlayback(action, path, event.payload.wasPlaying);
+        }
+        else if (action === "stop") { await stopPlayback(); }
         else if (action === "queue" && path) { enqueueSongRef.current(path); }
         else if (action === "tempo" && value !== undefined) {
-          await invoke("set_midi_tempo", { bpm: value });
-          setTempo(value);
-          setTempoDraft(formatTempoDraft(value));
+          await changeTempo(value);
         }
         else if (action === "transpose" && value !== undefined) { await changeTransposeRef.current(value); }
         else if (action === "volume" && value !== undefined) { await invoke("set_master_volume", { percent: value, persistGlobal: false }); setMasterVolume(value); }
@@ -4529,6 +4595,13 @@ export default function App() {
   const currentChord = recentChords[recentChords.length - 1];
   const keyLabel = detectedKey ? transposedNote(detectedKey.tonic, transpose) + " " + detectedKey.mode :
     (transpose === 0 ? "?" : `${transpose > 0 ? "+" : ""}${transpose} st`);
+  const canTranspose = !busy && playbackProfileReady;
+  useEffect(() => {
+    if (!serverUrl) return;
+    const controls = { tempo, transpose, keyLabel, canTranspose, canTempo: info.midi_loaded };
+    void invoke("set_lan_controls", { controls }).catch(error => setMessage(String(error)));
+  }, [serverUrl, tempo, transpose, keyLabel, canTranspose, info.midi_loaded]);
+
   const originalKey = keyTimeline[0]?.tick === 0 ? keyTimeline[0].label : null;
   const transposeStepper = <div className="key-stepper">
     <button data-icon-only type="button" aria-label="Transpose down" disabled={busy || !playbackProfileReady || transpose <= -12} onClick={() => void changeTranspose(transpose - 1)}><Icon name="minus" /></button>
@@ -4613,7 +4686,12 @@ export default function App() {
   </div>;
 
 
-  const playbackDockStatus = lyrics.playing ? "status-playing" : playbackStopped ? "status-stopped" : "status-normal";
+  const showLibraryDownload = starterLibraryPhase === "downloading" && !lyrics.playing;
+  const showUpdateDownload = !!updateDownload && !updateDownload.cancelling && !lyrics.playing;
+  const showDockDownload = showUpdateDownload || showLibraryDownload;
+  const libraryPercent = Math.min(100, Math.max(0, starterLibraryProgress));
+  const playbackDockStatus = showDockDownload ? "status-downloading" : lyrics.playing ? "status-playing" : playbackStopped ? "status-stopped" : "status-normal";
+  const dockProgress = showUpdateDownload ? updatePercent : showLibraryDownload ? libraryPercent : progress;
   return (
     <main onTouchStart={beginSectionSwipe}
       onTouchEnd={finishSectionSwipe} onTouchCancel={() => { sectionTouchRef.current = null; }}
@@ -4874,11 +4952,16 @@ export default function App() {
                     </>}
                     <p role="status">
                       {starterLibraryPhase === "indexing" ? "Indexing the starter library…" :
-                        starterLibraryPhase === "cancelling" ? "Cancelling download…" :
-                        starterLibraryPhase === "idle" ? starterLibraryStatus || (starterLibraryInstalled ? "Installed" : "504 MB download") : ""}
+                        starterLibraryPhase === "cancelling" ? "Pausing download…" :
+                        starterLibraryPhase === "downloading" ? "" :
+                        starterLibraryProgress >= 0
+                          ? `${starterLibraryProgress}% saved. ${starterLibraryStatus}`
+                          : starterLibraryStatus || (starterLibraryInstalled ? "Installed" : "504 MB download")}
                     </p>
                   </div>
-                  {starterLibraryPhase === "idle" && (starterLibraryInstalled
+                  {starterLibraryPhase === "idle" && (starterLibraryProgress >= 0
+                    ? <button type="button" className="btn btn-primary" onClick={() => void downloadStarterLibrary()}>Resume download</button>
+                    : starterLibraryInstalled
                     ? <button type="button" className="btn" onClick={() => askForConfirmation(
                       "Redownload starter library?", "This downloads a fresh 504 MB copy and restores starter songs removed from the library.",
                       downloadStarterLibrary, "REDOWNLOAD",
@@ -4887,7 +4970,7 @@ export default function App() {
                   {starterLibraryPhase === "downloading" && <button type="button" className="btn" onClick={() => {
                     setStarterLibraryPhase("cancelling");
                     window.GNSynthAndroid?.cancelStarterLibraryDownload();
-                  }}>Cancel download</button>}
+                  }}>Pause download</button>}
                 </section>}
                 {window.GNSynthAndroid && <div className="preferences-setting-card">
                   <div><strong>Shared MIDI folder</strong><p>Internal storage / GNSynth / Midi Files</p>
@@ -5128,6 +5211,18 @@ export default function App() {
                   })}
                 </section>
                 <div className="preferences-setting-card"><div><strong>LAN Web Control Password</strong></div><button className="btn btn-primary" onClick={async () => { const password = window.prompt("Enter a new web control password (4–128 characters):"); if (password === null) return; try { setMessage(await invoke<string>("change_web_password", { newPassword: password })); } catch (error) { setMessage(`Password change failed: ${String(error)}`); } }}><Icon name="lock" /> CHANGE PASSWORD</button></div>
+                <div className="preferences-setting-card">
+                  <div><strong>Web Control Sessions</strong><p>Sign out all browsers and cancel pending access requests. The password stays the same.</p></div>
+                  <button type="button" className="btn btn-danger" onClick={() => askForConfirmation(
+                    "Deauthorize all connections?",
+                    "Every browser will need to sign in again or request approval. Playback will continue.",
+                    async () => {
+                      await invoke("deauthorize_all_web");
+                      showToast("All web connections deauthorized.");
+                    },
+                    "DEAUTHORIZE ALL"
+                  )}><Icon name="lock" /> DEAUTHORIZE ALL CONNECTIONS</button>
+                </div>
 
               </div></Activity>}
               {visitedPreferencesTabs.includes("backup") && <Activity mode={preferencesTab === "backup" ? "visible" : "hidden"}><div className="preferences-panel">
@@ -5327,10 +5422,17 @@ export default function App() {
               </div>
             </>
           ) : (
-            <div className="lyrics-empty">{songKey ? "No embedded MIDI lyrics found in this song." : (userName && launchGreeting) || "Load a MIDI file containing embedded lyrics."}</div>
+            <div className="lyrics-empty">
+              {songKey ? "No embedded MIDI lyrics found in this song." : (userName && launchGreeting) || "Load a MIDI file containing embedded lyrics."}
+              {!songKey && showLibraryDownload && (
+                <div className="lyrics-download-status">
+                  Downloading MIDI library… <strong>{libraryPercent}%</strong>
+                </div>
+              )}
+            </div>
           )}
         </div>
-</div>
+        </div>
       </section>
 
       <section id="app-playlist" className={`playlist-panel collapsible-panel${desktopLayout ? "" : ` mobile-drawer-panel ${drawerClass("playlist")}`}`} data-section-slide={desktopLayout ? undefined : sectionSlideDirection("playlist")} inert={!desktopLayout && closingDrawer === "playlist"} onTransitionEnd={event => finishDrawerClose("playlist", event)}>
@@ -5655,8 +5757,12 @@ export default function App() {
           onClick={() => navigateCompactSection(activeNavigationSection)} />}
 
       <footer ref={playbackDockRef} className={`playback-dock player-transport ${playbackDockStatus}`} aria-label="Playback controls">
-        <div className="lyrics-progress dock-song-progress" hidden={!info.midi_loaded} aria-hidden="true">
-          <span ref={dockProgressRef} style={{ transform: `scaleX(${progress / 100})` }} />
+        <div className="lyrics-progress dock-song-progress" hidden={!showDockDownload && !info.midi_loaded}
+          aria-hidden={!showDockDownload} role={showDockDownload ? "progressbar" : undefined}
+          aria-label={showUpdateDownload ? "App update download" : showLibraryDownload ? "MIDI library download" : undefined}
+          aria-valuenow={showDockDownload ? dockProgress : undefined}>
+          <span key={showUpdateDownload ? "update" : showLibraryDownload ? "library" : "song"} ref={showDockDownload ? null : dockProgressRef}
+            style={{ transform: `scaleX(${dockProgress / 100})` }} />
         </div>
         <div className="dock-transport">
           <button data-icon-only type="button" className="play-btn" aria-label="Play" disabled={busy || !info.midi_loaded || lyrics.playing} title="Play (Ctrl+Space)" onClick={() => void togglePlayback()}><Icon name="play" /></button>
@@ -5830,7 +5936,7 @@ export default function App() {
         }}>
         <section className="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
           <div className="confirm-dialog-kicker">PLEASE CONFIRM</div><h2 id="confirm-title">{confirmDialog.title}</h2><p>{confirmDialog.message}</p>
-          <div className="confirm-dialog-actions"><button type="button" className="btn" autoFocus onClick={() => dismissConfirmation()}>CANCEL</button><button type="button" className="btn btn-danger" onClick={() => dismissConfirmation(true)}>{confirmDialog.confirmLabel || "CONFIRM"}</button></div>
+          <div className="confirm-dialog-actions"><button type="button" className="btn" autoFocus onClick={() => dismissConfirmation()}>{confirmDialog.accessId ? "DECLINE" : "CANCEL"}</button><button type="button" className="btn btn-danger" onClick={() => dismissConfirmation(true)}>{confirmDialog.confirmLabel || "CONFIRM"}</button></div>
         </section>
       </div>}
     </main>

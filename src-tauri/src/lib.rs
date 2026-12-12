@@ -4,6 +4,7 @@ mod channel_eq;
 mod midi_timing;
 mod song_suggestions;
 mod wifi_midi;
+mod web_access;
 #[cfg(target_os = "android")]
 mod android_midi;
 
@@ -36,10 +37,30 @@ use tiny_http::{Header, Response, Server};
 static ANDROID_MIDI_CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> =
     std::sync::OnceLock::new();
 
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LanControls {
+    tempo: f64,
+    transpose: i32,
+    key_label: String,
+    can_transpose: bool,
+    can_tempo: bool,
+}
+
+#[derive(Default)]
+struct LanUpcoming {
+    titles: [String; 2],
+    queue: Vec<String>,
+    playlist_count: Option<usize>,
+}
+
 struct AppState {
+    lan_controls: Arc<RwLock<LanControls>>,
     engine: Arc<Mutex<Option<FluidSynthEngine>>>,
     db: Arc<Mutex<Connection>>,
     web_sessions: Arc<Mutex<HashMap<String, Instant>>>,
+    web_access: Arc<Mutex<web_access::Access>>,
+    lan_upcoming: Arc<RwLock<LanUpcoming>>,
     lan_font_family: Arc<RwLock<String>>,
     lyrics: Arc<RwLock<LyricTimeline>>,
     live: Arc<RwLock<LiveSnapshot>>,
@@ -3704,7 +3725,7 @@ fn local_ipv4() -> String {
 
 const LIVE_PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><meta name="theme-color" content="#1f1f1f"><title>GNSynth Live</title><link rel="icon" type="image/png" href="/logo.png"><link rel="stylesheet" href="/fonts/gnsynth.css"><style>
 .remote-logo{position:fixed;top:max(10px,env(safe-area-inset-top));left:max(10px,env(safe-area-inset-left));width:clamp(36px,8vw,56px);height:auto;border-radius:9px}
-*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#1f1f1f;color:#eef4fb;font-family:var(--app-font,Inter,"Segoe UI",sans-serif);overscroll-behavior:none}body{display:grid;place-items:center}main{width:min(1000px,100%);height:100dvh;max-height:100dvh;padding:clamp(12px,3vw,26px);display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;overflow:hidden}.song{color:#aaa;margin:0 0 clamp(12px,3vh,26px);font-size:clamp(12px,2vw,15px);max-width:94vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.previous,.next,.current{color:#fff;font-size:clamp(30px,6vw,68px);font-weight:800;line-height:1.2;min-height:1.2em;margin:clamp(8px,1.8vh,16px) 0;max-width:96vw;overflow-wrap:anywhere}.next{opacity:1}.word-highlight{color:#ed8627}.beat-rail{display:flex;justify-content:center;gap:7px;height:12px;margin:0 auto 14px}.beat-rail span{width:22px;height:3px;border-radius:2px;background:#48515b}.beat-rail span.beat-active{background:#ed8627}.progress{height:4px;background:#333;border-radius:9px;margin:14px auto;width:min(520px,82vw);overflow:hidden;flex:none}.bar{height:100%;background:#ed8627;width:0}.status{color:#aaa;font-size:11px;margin:10px 0 0;flex:none}.toolbar{display:none;position:fixed;left:0;right:0;bottom:max(14px,env(safe-area-inset-bottom));z-index:5;align-items:center;justify-content:center;gap:8px;margin:0;padding:8px 12px}.toolbar button{width:42px;height:38px;padding:0;font-size:18px}.btn,button{background:#ed8627;color:#171717;border:0;border-radius:8px;padding:9px 12px;font-weight:700;cursor:pointer;touch-action:manipulation}.secondary{background:#414141;color:#fff}.icon-btn{background:#353535;color:#fff;border:1px solid #555;border-radius:9px}.login-trigger{display:block;position:fixed;left:50%;bottom:max(14px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:5;min-height:38px;min-width:112px;padding:9px 16px;font-size:12px;letter-spacing:.04em}.modal-backdrop{display:none;position:fixed;inset:0;z-index:20;background:#000b;padding:14px;align-items:center;justify-content:center}.modal-backdrop.open{display:flex}.modal{width:min(480px,100%);max-height:min(86dvh,760px);overflow:auto;overscroll-behavior:contain;background:#292929;border:1px solid #555;border-radius:15px;padding:16px;text-align:left;box-shadow:0 20px 70px #0009}.modal h3{margin:0;color:#ed8627;font-size:14px;letter-spacing:.04em}.modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}.close-btn{width:32px;height:30px;padding:0;background:#414141;color:#fff;font-size:18px}.field{width:100%;background:#181818;color:#fff;border:1px solid #555;border-radius:8px;padding:11px;font-size:16px}.modal-actions{display:flex;gap:8px;margin-top:10px}.modal-actions button{flex:1;min-height:38px}.err{color:#ff8b8b;font-size:12px;min-height:16px;margin-top:8px}.songitem{display:flex;align-items:center;gap:10px;width:100%;background:#383838;color:#fff;margin:5px 0;padding:7px 8px;min-height:42px;font-size:13px}.song-actions{display:flex;gap:5px}.songitem-title{flex:1;min-width:0;text-align:left;overflow-wrap:anywhere}.song-load{flex:none;min-width:44px;min-height:34px;padding:7px}.playlist-heading{color:#ed8627;font-weight:bold;margin:12px 0 6px;font-size:12px}.control{margin:14px 0}.control label{display:flex;justify-content:space-between;color:#ddd;font-size:12px;margin-bottom:7px}.control input{width:100%;min-height:28px;accent-color:#ed8627}.empty{color:#aaa;font-size:13px;padding:12px 2px}.modal .row{display:flex;gap:8px;align-items:center}.login-modal .row{flex-direction:column;align-items:stretch}@media(max-width:600px){main{padding:10px 12px}.song{margin-bottom:12px;font-size:12px}.previous,.next,.current{font-size:clamp(28px,8vw,44px);margin:8px 0;line-height:1.22}.beat-rail{margin-bottom:10px}.progress{width:92vw;margin:12px auto}.status{font-size:10px;margin-top:8px}.toolbar{margin-top:12px;gap:7px}.toolbar button{width:40px;height:36px}.modal{padding:14px;border-radius:13px}.songitem{flex-wrap:wrap;gap:6px}.songitem-title{flex-basis:100%}.control{margin:12px 0}.control input{min-height:32px}}
+*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#1f1f1f;color:#eef4fb;font-family:var(--app-font,Inter,"Segoe UI",sans-serif);overscroll-behavior:none}body{display:grid;place-items:center}main{width:min(1000px,100%);height:100dvh;max-height:100dvh;padding:clamp(12px,3vw,26px);display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;overflow:hidden}.song{color:#aaa;margin:0 0 clamp(12px,3vh,26px);font-size:clamp(12px,2vw,15px);max-width:94vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.previous,.next,.current{color:#fff;font-size:clamp(30px,6vw,68px);font-weight:800;line-height:1.2;min-height:1.2em;margin:clamp(8px,1.8vh,16px) 0;max-width:96vw;overflow-wrap:anywhere}.next{opacity:1}.word-highlight{color:#ed8627}.beat-rail{display:flex;justify-content:center;gap:7px;height:12px;margin:0 auto 14px}.beat-rail span{width:22px;height:3px;border-radius:2px;background:#48515b}.beat-rail span.beat-active{background:#ed8627}.player-dock{position:fixed;inset:auto 0 0;z-index:5;display:grid;grid-template-columns:100%;justify-items:center;align-items:center;background:#292929;padding:12px 10px max(10px,env(safe-area-inset-bottom))}:root[data-theme="light"] .player-dock{background:#fff}.progress{position:absolute;inset:0 0 auto;height:2px;background:#555;overflow:hidden;pointer-events:none}.bar{height:100%;background:#ed8627;width:0}.status{color:#aaa;font-size:11px;margin:10px 0 0;flex:none}.toolbar{display:none;align-items:center;justify-content:center;gap:8px;width:100%}.toolbar button{width:42px;height:38px;padding:0;font-size:18px}.btn,button{background:#ed8627;color:#171717;border:0;border-radius:8px;padding:9px 12px;font-weight:700;cursor:pointer;touch-action:manipulation}.secondary{background:#414141;color:#fff}.icon-btn{background:#353535;color:#fff;border:1px solid #555;border-radius:9px}.login-trigger{display:block;min-height:38px;min-width:112px;padding:9px 16px;font-size:12px;letter-spacing:.04em}.modal-backdrop{display:flex;opacity:0;visibility:hidden;pointer-events:none;position:fixed;inset:0;z-index:20;background:#000b;padding:14px;align-items:center;justify-content:center}.modal-backdrop.open{opacity:1;visibility:visible;pointer-events:auto}.modal{width:min(480px,100%);max-height:min(86dvh,760px);overflow:auto;overscroll-behavior:contain;background:#292929;border:1px solid #555;border-radius:15px;padding:16px;text-align:left;box-shadow:0 20px 70px #0009}.modal h3{margin:0;color:#ed8627;font-size:14px;letter-spacing:.04em}.modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}.close-btn{width:32px;height:30px;padding:0;background:#414141;color:#fff;font-size:18px}.field{width:100%;background:#181818;color:#fff;border:1px solid #555;border-radius:8px;padding:11px;font-size:16px}.modal-actions{display:flex;gap:8px;margin-top:10px}.modal-actions button{flex:1;min-height:38px}.err{color:#ff8b8b;font-size:12px;min-height:16px;margin-top:8px}.songitem{display:flex;align-items:center;gap:10px;width:100%;background:#383838;color:#fff;margin:5px 0;padding:7px 8px;min-height:42px;font-size:13px}.song-actions{display:flex;gap:5px}.songitem-title{flex:1;min-width:0;text-align:left;overflow-wrap:anywhere}.song-load{flex:none;min-width:44px;min-height:34px;padding:7px}.queue-heading{color:#ed8627;font-weight:bold;margin:12px 0 6px;font-size:12px}.control{margin:14px 0}.control label{display:flex;justify-content:space-between;color:#ddd;font-size:12px;margin-bottom:7px}.control input{width:100%;min-height:28px;accent-color:#ed8627}.empty{color:#aaa;font-size:13px;padding:12px 2px}.modal .row{display:flex;gap:8px;align-items:center}.login-modal .row{flex-direction:column;align-items:stretch}@media(max-width:600px){main{padding:10px 12px}.song{margin-bottom:12px;font-size:12px}.previous,.next,.current{font-size:clamp(28px,8vw,44px);margin:8px 0;line-height:1.22}.beat-rail{margin-bottom:10px}.status{font-size:10px;margin-top:8px}.toolbar{gap:7px}.toolbar button{width:40px;height:36px}.modal{padding:14px;border-radius:13px}.songitem{flex-wrap:wrap;gap:6px}.songitem-title{flex-basis:100%}.control{margin:12px 0}.control input{min-height:32px}}
 button,input,select,textarea{font-family:inherit}
 .theme-toggle{position:fixed;top:max(10px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));z-index:6}
 :root[data-theme="light"]{color-scheme:light}
@@ -3712,22 +3733,120 @@ button,input,select,textarea{font-family:inherit}
 :root[data-theme="light"] :is(.current,.next,.previous,.control label){color:#202832}
 :root[data-theme="light"] :is(.song,.status,.empty){color:#49596a}
 :root[data-theme="light"] :is(.modal,.field,.songitem,.close-btn,.icon-btn,.secondary){background:#fff;color:#202832;border-color:#bcc8d4}
-:root[data-theme="light"] :is(.modal h3,.playlist-heading,.word-highlight){color:#a84b0b}
+:root[data-theme="light"] :is(.modal h3,.queue-heading,.word-highlight){color:#a84b0b}
 :root[data-theme="light"] :is(.progress,.beat-rail span:not(.beat-active)){background:#b4bec9}
 :root[data-theme="light"] .err{color:#9b2424}
-</style></head><body><img class="remote-logo" src="/logo.png" width="56" height="56" alt="GNSynth"><main><div id="song" class="song">Waiting for a song…</div><div id="beatRail" class="beat-rail"></div><div id="current" class="current">Waiting for lyrics</div><div id="upcoming" class="next"></div><div class="progress"><div id="bar" class="bar"></div></div><div id="status" class="status">Connecting…</div>
-<button id="themeToggle" class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">&#9728;</button><button id="openLogin" class="login-trigger">(CONTROL)</button><div class="toolbar" id="toolbar"><button id="play" class="icon-btn" title="Play" aria-label="Play">▶</button><button id="stop" class="icon-btn" title="Stop" aria-label="Stop">■</button><button id="openPlaylist" class="icon-btn" title="Playlist" aria-label="Playlist">☷</button><button id="openLibrary" class="icon-btn" title="Song library" aria-label="Song library">♫</button><button id="refresh" class="icon-btn" title="Refresh playlist" aria-label="Refresh playlist">↻</button><button id="openSettings" class="icon-btn" title="Playback settings" aria-label="Playback settings">⚙</button></div>
-<div class="modal-backdrop" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle"><section class="modal login-modal"><div class="modal-head"><h3 id="loginTitle">REMOTE CONTROL LOGIN</h3><button id="closeLogin" class="close-btn" type="button" aria-label="Close">×</button></div><div class="row"><input id="password" class="field" type="password" placeholder="Enter web control password" autocomplete="current-password"><div class="modal-actions"><button id="loginBtn">UNLOCK</button></div></div><div id="loginError" class="err"></div></section></div>
-<div class="modal-backdrop" id="playlistModal" role="dialog" aria-modal="true" aria-labelledby="playlistTitle"><section class="modal"><div class="modal-head"><h3 id="playlistTitle">PLAYLIST</h3><button class="close-btn" data-close="playlistModal" aria-label="Close">×</button></div><div id="playlist"><div class="empty">Loading playlists…</div></div><div id="playlistError" class="err"></div></section></div>
+.steppers{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;text-align:center}
+.steppers small{font-size:11px;font-weight:bold;letter-spacing:.05em}
+.stepper{display:grid;grid-template-columns:38px 1fr 38px;align-items:center;gap:4px;margin-top:6px}
+.stepper button{width:38px;height:38px;padding:0;font-size:21px;border-radius:50%;touch-action:manipulation}
+.stepper :disabled{opacity:.35}
+.stepper input,.stepper strong{width:100%;min-width:0;text-align:center;color:inherit;font:700 16px var(--app-font,sans-serif)}
+.stepper input{background:transparent;border:0;padding:8px 0}
+#webNotice{position:fixed;z-index:25;bottom:calc(78px + env(safe-area-inset-bottom));left:50%;transform:translate(-50%,6px);max-width:min(90vw,480px);width:max-content;border-radius:10px;padding:11px 16px;background:#303238;color:white;box-shadow:0 5px 20px #0004;font-size:14px;overflow-wrap:anywhere;pointer-events:none;opacity:0}
+#webNotice.visible{opacity:1;transform:translate(-50%,0)}
+#webNotice.success{background:#155438;color:#ecfff5;border:1px solid #36b878}
+@media(prefers-reduced-motion:no-preference){#webNotice{transition:opacity 170ms ease,transform 170ms ease}}
+#loginModal .login-modal{width:min(344px,100%);padding:12px}
+#loginModal .modal-head{margin-bottom:8px}
+#loginModal .modal-actions{margin-top:8px}
+#loginModal .field{padding:8px 10px}
+#loginError:empty,.login-modal:has(#approvalStatus:not([hidden])) :is(.row,#loginBtn){display:none}
+#approvalStatus{text-align:center;font-size:13px;line-height:1.35}
+#approvalStatus strong{display:block;font-size:22px;letter-spacing:.16em;margin:2px 0}
+#loginModal button:disabled{opacity:.55;cursor:wait}
+#queue .songitem{overflow-wrap:anywhere}
+#libraryResults .songitem{display:block;padding:0;border-radius:8px}
+#libraryResults .songitem:has([aria-expanded="true"]){box-shadow:inset 0 0 0 1px #ed8627}
+#libraryResults .songitem-title{background:none;color:inherit;width:100%;border:none;font:inherit;text-align:left;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:44px;padding:9px 12px;cursor:pointer}
+
+#libraryResults .songitem-title::after{content:"";flex:none;width:6px;height:6px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg)}
+#libraryResults .songitem-title[aria-expanded="true"]::after{transform:rotate(225deg)}
+#libraryResults .song-actions{padding:0 12px 10px}
+#libraryResults .song-expand{display:grid;grid-template-rows:0fr;opacity:0}
+#libraryResults .song-expand>div{min-height:0;overflow:hidden}
+#libraryResults [aria-expanded="true"]+.song-expand{grid-template-rows:1fr;opacity:1}
+#queueModal .modal,#libraryModal .modal{box-sizing:border-box;width:min(480px,100%);height:min(760px,86dvh,100%);display:flex;flex-direction:column;overflow:hidden}
+#libraryModal .modal-head,#librarySearch{flex:none}
+#queue,#libraryResults{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+#libraryError{max-height:25%;overflow:auto}
+.upcoming-songs{position:fixed;top:max(10px,env(safe-area-inset-top));left:calc(max(10px,env(safe-area-inset-left)) + clamp(36px,8vw,56px) + 10px);right:calc(max(10px,env(safe-area-inset-right)) + 60px);min-height:clamp(36px,8vw,56px);display:flex;align-items:center;gap:10px;text-align:left;font-size:clamp(12px,1.6vw,16px);line-height:1.4}
+.upcoming-songs div{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.upcoming-songs b{color:#ed8627;margin-right:.5em}
+:root[data-theme="light"] .upcoming-songs b{color:#a84b0b}
+#openQueue{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:40px;padding:0 10px;font:inherit;font-weight:700; border-color:#ed8627}
+#songCount{font-variant-numeric:tabular-nums}
+:root[data-theme="light"] #openQueue{border-color:#a84b0b}
+
+.player-dock[data-state="playing"]{--dock-start:#0d4b30;--dock-end:#113025;--glow:#0b6b3c44}
+.player-dock[data-state="stopped"]{--dock-start:#5b1c21;--dock-end:#30181d;--glow:#8e202b44}
+:root[data-theme="light"] .player-dock[data-state="playing"]{--dock-start:#e4f0e9;--dock-end:#e4f0e9;--glow:transparent}
+:root[data-theme="light"] .player-dock[data-state="stopped"]{--dock-start:#f4e8e8;--dock-end:#f4e8e8;--glow:transparent}
+:root .player-dock[data-state]{background:linear-gradient(105deg,var(--dock-start),var(--dock-end));box-shadow:0 -8px 28px var(--glow)}
+.player-dock .toolbar{display:flex}
+.player-dock :is(.toolbar,.login-trigger){grid-area:1/1}
+.player-dock:not(.unlocked) .toolbar,.player-dock.unlocked .login-trigger{visibility:hidden;opacity:0;pointer-events:none}
+@media(prefers-reduced-motion:no-preference){
+  .modal-backdrop{transition:opacity 160ms ease,visibility 0s linear 160ms}
+  .modal-backdrop.open{transition-delay:0s}
+  .modal-backdrop .modal{transform:translateY(12px) scale(.975);transition:transform 160ms ease-in}
+  .modal-backdrop.open .modal{transform:none;transition:transform 210ms cubic-bezier(.2,.8,.2,1)}
+  .player-dock{transition:box-shadow 240ms ease}
+  .player-dock :is(.toolbar,.login-trigger){transition:opacity 160ms,transform 180ms,visibility 160ms}
+  .player-dock:not(.unlocked) .toolbar,.player-dock.unlocked .login-trigger{transform:translateY(6px)}
+  .player-dock button{transition:background-color 220ms,border-color 220ms,color 220ms,transform 120ms}
+  button:active:not(:disabled){scale:.96}
+  #libraryResults .songitem-title::after{transition:transform 180ms ease}
+  #libraryResults .songitem{transition:box-shadow 180ms ease}
+  #libraryResults .song-expand{transition:grid-template-rows 200ms ease-in-out,opacity 180ms ease}
+  #approvalStatus,.login-modal .row,#loginBtn,#loginError{transition:opacity 150ms}
+  #approvalStatus[hidden],.login-modal:has(#approvalStatus:not([hidden])) :is(.row,#loginBtn),#loginError:empty{opacity:0}
+  @starting-style{#approvalStatus,.login-modal .row,#loginBtn,#loginError{opacity:0}}
+}
+</style></head><body><header class="upcoming-songs"><button id="openQueue" type="button" class="icon-btn" aria-haspopup="dialog" aria-controls="queueModal" title="Queue" aria-label="Queue"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" style="vertical-align:middle"><path d="M3 5h13v2H3zm0 5h13v2H3zm0 5h7v2H3zm15-6h5v3h-3v6a3.5 3.5 0 1 1-2-3.16z"/></svg><span id="songCount">0</span></button><div id="upcomingTitle" hidden><b id="nextLabel">Next</b><span id="nextTitle"></span></div></header><img class="remote-logo" src="/logo.png" width="56" height="56" alt="GNSynth"><main><div id="song" class="song">Waiting for a song…</div><div id="beatRail" class="beat-rail"></div><div id="current" class="current">Waiting for lyrics</div><div id="upcoming" class="next"></div><div id="status" class="status">Connecting…</div>
+<button id="themeToggle" class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">&#9728;</button><div id="webNotice" role="status" aria-live="polite"></div><footer class="player-dock" id="playerDock"><div class="progress"><div id="bar" class="bar"></div></div><button id="openLogin" class="login-trigger">(CONTROL)</button><div class="toolbar" id="toolbar"><button id="play" class="icon-btn" title="Play" aria-label="Play">▶</button><button id="stop" class="icon-btn" title="Stop" aria-label="Stop">■</button><button id="openLibrary" class="icon-btn" title="Song library" aria-label="Song library">♫</button><button id="openSettings" class="icon-btn" title="Playback settings" aria-label="Playback settings">⚙</button></div></footer>
+<div class="modal-backdrop" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle"><section class="modal login-modal"><div class="modal-head"><h3 id="loginTitle">REMOTE CONTROL LOGIN</h3><button id="closeLogin" class="close-btn" type="button" aria-label="Close">×</button></div><div class="row"><input id="password" class="field" type="password" aria-label="Web control password" placeholder="Password" autocomplete="current-password"></div>
+<div id="approvalStatus" role="status" hidden></div>
+<div class="modal-actions"><button id="loginBtn">UNLOCK</button><button id="requestBtn" class="secondary">REQUEST</button></div>
+<div id="loginError" role="alert" class="err"></div></section></div>
+<div class="modal-backdrop" id="queueModal" role="dialog" aria-modal="true" aria-labelledby="queueTitle"><section class="modal"><div class="modal-head"><h3 id="queueTitle">QUEUE</h3><button class="close-btn" data-close="queueModal" aria-label="Close">×</button></div><div id="queue"><div class="empty">Loading queue…</div></div><div id="queueError" class="err"></div></section></div>
 <div class="modal-backdrop" id="libraryModal" role="dialog" aria-modal="true" aria-labelledby="libraryTitle"><section class="modal"><div class="modal-head"><h3 id="libraryTitle">SONG LIBRARY</h3><button class="close-btn" data-close="libraryModal" aria-label="Close">×</button></div><input id="librarySearch" class="field" type="search" placeholder="Search song number or title" autocomplete="off"><div id="libraryResults"><div class="empty">Loading song library…</div></div><div id="libraryError" class="err"></div></section></div>
 <div class="modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle"><section class="modal"><div class="modal-head"><h3 id="settingsTitle">PLAYBACK CONTROLS</h3><button class="close-btn" data-close="settingsModal" aria-label="Close">×</button></div>
 <div class="control"><label><span>SEEK</span><b id="seekVal">0:00 / 0:00</b></label><input id="seek" type="range" min="0" max="1" step="0.1" value="0"></div>
-<div class="control"><label><span>TEMPO</span><b id="tempoVal">120 BPM</b></label><input id="tempo" type="range" min="30" max="300" step="0.5" value="120"></div>
-<div class="control"><label><span>TRANSPOSE</span><b id="transposeVal">0</b></label><input id="transpose" type="range" min="-12" max="12" step="1" value="0"></div>
+<div class="steppers">
+<div><small>TEMPO (BPM)</small><div class="stepper">
+<button id="tempoDown" class="icon-btn" aria-label="Decrease tempo">?</button>
+<input id="tempo" aria-label="Tempo in BPM" type="text" inputmode="numeric" maxlength="3" value="120">
+<button id="tempoUp" class="icon-btn" aria-label="Increase tempo">+</button>
+</div></div>
+<div><small>KEY</small><div class="stepper">
+<button id="transposeDown" class="icon-btn" aria-label="Transpose down">?</button>
+<strong id="keyLabel">?</strong>
+<button id="transposeUp" class="icon-btn" aria-label="Transpose up">+</button>
+</div></div>
+</div>
 <div class="control"><label><span>MASTER VOLUME</span><b id="volumeVal">200%</b></label><input id="volume" type="range" min="0" max="300" step="1" value="200"></div>
 <div class="control"><label><span>OUTPUT GAIN</span><b id="gainVal">0.0 dB</b></label><input id="gain" type="range" min="-12" max="12" step="0.5" value="0"></div><div id="controlError" class="err"></div></section></div></main>
 <script>
-let token='';let lineCache='';let wordNodes=[];let beatCount=0;let lyricOrder='';const $=id=>document.getElementById(id);const modals=['loginModal','playlistModal','libraryModal','settingsModal'];function showModal(id){$(id).classList.add('open');}function hideModal(id){$(id).classList.remove('open');}function closeModals(){modals.forEach(hideModal);}async function control(action,value){if(!token)return false;try{const payload=(action==='load'||action==='queue'||action==='play_song')?{action,path:value}:typeof value==='undefined'?{action}:{action,value};const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify(payload)});if(!r.ok){const message=await r.text();const error=message||'Control request failed.';$('controlError').textContent=error;$('playlistError').textContent=error;$('libraryError').textContent=error;if(r.status===401)logout();return false;}return true;}catch(e){const message=String(e.message||e);$('controlError').textContent=message;$('playlistError').textContent=message;$('libraryError').textContent=message;return false;}}
+function readTab(key) {
+  try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
+}
+function saveTab(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch {}
+}
+let noticeTimer;
+function notice(message, success = false) {
+  const banner = $('webNotice');
+  clearTimeout(noticeTimer);
+  banner.textContent = message;
+  banner.classList.toggle('success', success);
+  banner.classList.add('visible');
+  noticeTimer = setTimeout(() => banner.classList.remove('visible'), 2800);
+}
+let token=readTab('gnsynth.webSession');let lineCache='';let wordNodes=[];let beatCount=0;let lyricOrder='';const $=id=>document.getElementById(id);const modals=['loginModal','queueModal','libraryModal','settingsModal'];function showModal(id){$(id).classList.add('open');}function hideModal(id){if(id==='loginModal') cancelAccess();$(id).classList.remove('open');}function closeModals(){modals.forEach(hideModal);}async function control(action,value){if(!token)return false;try{const payload=(action==='load'||action==='queue'||action==='play_song')?{action,path:value}:typeof value==='undefined'?{action}:{action,value};const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify(payload)});if(!r.ok){const message=await r.text();const error=message||'Control request failed.';$('controlError').textContent=error;$('queueError').textContent=error;$('libraryError').textContent=error;if(r.status===401)logout();return false;}return true;}catch(e){const message=String(e.message||e);$('controlError').textContent=message;$('queueError').textContent=message;$('libraryError').textContent=message;return false;}}
 function setTheme(light) {
   document.documentElement.dataset.theme = light ? 'light' : 'dark';
   const button = $('themeToggle');
@@ -3738,18 +3857,147 @@ function setTheme(light) {
 }
 try { setTheme(localStorage.getItem('gnsynth-remote-theme') === 'light'); } catch { setTheme(false); }
 $('themeToggle').onclick = () => setTheme(document.documentElement.dataset.theme !== 'light');
-function openLogin(){$('loginModal').classList.add('open');$('password').focus();}function logout(){$('toolbar').style.display='none';$('openLogin').style.display='block';token='';closeModals();}
-$('openLogin').onclick=openLogin;$('closeLogin').onclick=()=>hideModal('loginModal');document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>hideModal(b.dataset.close));modals.forEach(id=>$(id).onclick=e=>{if(e.target===$(id))hideModal(id);});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModals();});
-$('loginBtn').onclick=async()=>{try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('password').value})});const d=await r.json();if(!r.ok)throw Error(d.error||'Login failed');token=d.token;hideModal('loginModal');$('openLogin').style.display='none';$('toolbar').style.display='flex';$('loginError').textContent='';$('password').value='';loadPlaylists();}catch(e){$('loginError').textContent=String(e.message||e);}};
+let queueAfterLogin = false;
+function openLogin(forQueue = false){queueAfterLogin = forQueue;$('loginError').textContent='';$('loginModal').classList.add('open');$('password').focus();}
+function logout() {
+  token = '';
+  saveTab('gnsynth.webSession', '');
+  saveTab('gnsynth.librarySearch', '');
+  clearTimeout(librarySearchTimer);
+  librarySongs = [];
+  recentLibrarySongs = [];
+  libraryQuery = $('librarySearch').value = '';
+  $('libraryResults').replaceChildren();
+  $('queue').replaceChildren();
+  delete $('queue').dataset.contents;
+  $('playerDock').classList.remove('unlocked');
+  closeModals();
+  notice('Web controls signed out');
+}
+$('openLogin').onclick=()=>openLogin();$('closeLogin').onclick=()=>hideModal('loginModal');document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>hideModal(b.dataset.close));modals.forEach(id=>$(id).onclick=e=>{if(e.target===$(id))hideModal(id);});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModals();});
+function finishLogin(session) {
+    const requestedQueue = queueAfterLogin && $('loginModal').classList.contains('open');
+    token = session;
+    saveTab('gnsynth.webSession', session);
+    hideModal('loginModal');
+    $('playerDock').classList.add('unlocked');
+    $('password').value = '';
+    if (requestedQueue) showQueue();
+}
+let approval = null;
+async function accessCall(action, id) {
+  const response = await fetch('/api/access/' + action, {
+    method: 'POST', headers: {'X-GNSynth-Request': id}, cache: 'no-store',
+    keepalive: action === 'cancel', signal: AbortSignal.timeout(10000)
+  });
+  const data = await response.json();
+  if (!response.ok || data.error) throw Error(data.error || 'Request failed');
+  return data;
+}
+function resetAccess() {
+  approval = null;
+  $('approvalStatus').hidden = true;
+  $('requestBtn').textContent = 'REQUEST';
+  $('password').disabled = $('loginBtn').disabled = false;
+}
+function cancelAccess() {
+  if (!approval) return;
+  const id = approval.id;
+  resetAccess();
+  if (id) void accessCall('cancel', id).catch(() => {});
+}
+window.addEventListener('pagehide', cancelAccess);
+$('requestBtn').onclick = async () => {
+  if (approval) return cancelAccess();
+  const current = {};
+  approval = current;
+  $('loginError').textContent = '';
+  $('password').disabled = $('loginBtn').disabled = true;
+  $('requestBtn').textContent = 'CANCEL';
+  const status = $('approvalStatus');
+  status.hidden = false;
+  status.textContent = 'Sending request?';
+  try {
+    const request = await accessCall('request', 'new');
+    if (!request.id || !request.code) throw Error('Approval unavailable');
+    current.id = request.id;
+    if (approval !== current) {
+      void accessCall('cancel', current.id).catch(() => {});
+      return;
+    }
+    const code = document.createElement('strong');
+    code.textContent = request.code;
+    status.replaceChildren('Waiting for approval in GNSynth', code, 'Match this code in the app.');
+    while (approval === current) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (approval !== current) return;
+      const result = await accessCall('status', current.id);
+      if (approval !== current) return;
+      if (result.token) {
+        resetAccess();
+        finishLogin(result.token);
+        return;
+      }
+      if (!result.pending) throw Error('Approval unavailable');
+    }
+  } catch (error) {
+    if (approval !== current) return;
+    cancelAccess();
+    $('loginError').textContent = String(error.message || error);
+  }
+};
+$('loginBtn').onclick = async () => {
+  const button = $('loginBtn');
+  if (button.disabled) return;
+  button.disabled = true;
+  $('requestBtn').disabled = true;
+  button.textContent = 'Checking?';
+  $('loginError').textContent = '';
+  try {
+    const response = await fetch('/api/login', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: $('password').value})
+    });
+    const data = await response.json();
+    if (!response.ok || !data.token) throw Error(data.error || 'Login failed');
+    finishLogin(data.token);
+  } catch (error) {
+    $('loginError').textContent = String(error.message || error);
+  } finally {
+    button.disabled = false;
+    $('requestBtn').disabled = false;
+    button.textContent = 'UNLOCK';
+  }
+};
+$('password').onkeydown = event => { if (event.key === 'Enter') $('loginBtn').click(); };
 function songRow(song, modal, label) {
   const row = document.createElement('div');
   row.className = 'songitem';
-  const title = document.createElement('span');
+  const title = document.createElement('button');
+  title.type = 'button';
+  const panel = document.createElement('div');
+  panel.className = 'song-expand';
+  const clip = document.createElement('div');
+  panel.append(clip);
+  function expand(open) {
+    title.setAttribute('aria-expanded', String(open));
+    panel.inert = !open;
+  }
+  expand(false);
+  title.onclick = () => {
+    const previous = $('libraryResults').querySelector('[aria-expanded="true"]');
+    if (previous && previous !== title) {
+      previous.setAttribute('aria-expanded', 'false');
+      previous.nextElementSibling.inert = true;
+    }
+    expand(previous !== title);
+  };
   title.className = 'songitem-title';
   title.textContent = label;
   const actions = document.createElement('div');
   actions.className = 'song-actions';
-  for (const [action, text] of [['queue', 'Queue'], ['load', 'Load'], ['play_song', 'Play']]) {
+  const buttons = [['play_song', 'Play'], ['queue', 'Add to Queue']];
+  for (const [action, text] of buttons) {
     const button = document.createElement('button');
     button.className = action === 'play_song' ? 'song-load' : 'song-load secondary';
     button.type = 'button';
@@ -3757,45 +4005,58 @@ function songRow(song, modal, label) {
     button.setAttribute('aria-label', text + ' ' + song.title);
     button.onclick = async () => {
       for (const item of actions.children) item.disabled = true;
-      $('playlistError').textContent = '';
+      $('queueError').textContent = '';
       $('libraryError').textContent = '';
       try {
-        if (await control(action, song.path) && action !== 'queue') hideModal(modal);
+        const session = token;
+        if (!await control(action, song.path) || session !== token) return;
+        hideModal(modal);
+        if (action === 'queue') notice('? Added to Queue ? ' + song.title, true);
       } finally {
         for (const item of actions.children) item.disabled = false;
       }
     };
     actions.append(button);
   }
-  row.append(title, actions);
+  clip.append(actions);
+  row.append(title, panel);
   return row;
 }
-async function loadPlaylists() {
-  if (!token) return;
+let queueLoading = false;
+async function loadQueue() {
+  if (!token || queueLoading || !$('queueModal').classList.contains('open')) return;
+  const session = token;
+  queueLoading = true;
   try {
-    const response = await fetch('/api/playlists', {headers: {'Authorization': 'Bearer ' + token}});
-    if (!response.ok) throw Error('Could not load playlist');
-    const lists = await response.json();
-    const root = $('playlist');
+    const response = await fetch('/api/queue', {headers: {Authorization: 'Bearer ' + session}});
+    if (session !== token) return;
+    if (response.status === 401) return logout();
+    if (!response.ok) throw Error('Could not load queue');
+    const titles = await response.json();
+    if (session !== token) return;
+    const root = $('queue');
+    $('queueError').textContent = '';
+    if (root.dataset.contents === JSON.stringify(titles)) return;
+    root.dataset.contents = JSON.stringify(titles);
     root.replaceChildren();
-    if (!lists.length) {
-      root.innerHTML = '<div class="empty">No playlists found in the app.</div>';
-      return;
-    }
-    for (const list of lists) {
-      const heading = document.createElement('div');
-      heading.className = 'playlist-heading';
-      heading.textContent = list.name + ' (' + list.songs.length + ')';
-      root.append(heading);
-      for (const song of list.songs) root.append(songRow(song, 'playlistModal', song.title));
-    }
+    if (!titles.length) root.innerHTML = '<div class="empty">Queue is empty</div>';
+    titles.forEach((title, index) => {
+      const row = document.createElement('div');
+      row.className = 'songitem';
+      row.textContent = (index + 1) + '. ' + title;
+      root.append(row);
+    });
   } catch (error) {
-    $('playlistError').textContent = String(error.message || error);
+    if (session === token) $('queueError').textContent = 'Could not load queue';
+  } finally {
+    queueLoading = false;
   }
 }
+setInterval(loadQueue, 1500);
 let librarySongs = [];
 let recentLibrarySongs = [];
-let libraryQuery = '';
+$('librarySearch').value = token ? readTab('gnsynth.librarySearch') : '';
+let libraryQuery = $('librarySearch').value.trim();
 let librarySearchTimer;
 function renderLibrary() {
   const root = $('libraryResults');
@@ -3832,6 +4093,8 @@ async function loadLibrary() {
       fetch('/api/library', {headers}),
       fetch('/api/recent-songs', {headers})
     ]);
+    if (session !== token) return;
+    if (library.status === 401 || recent.status === 401) return logout();
     if (!library.ok || !recent.ok) throw Error('Could not load song library');
     const [songs, recentSongs] = await Promise.all([library.json(), recent.json()]);
     if (session !== token) return;
@@ -3844,6 +4107,7 @@ async function loadLibrary() {
 }
 $('librarySearch').addEventListener('input', () => {
   clearTimeout(librarySearchTimer);
+  saveTab('gnsynth.librarySearch', $('librarySearch').value);
   const query = $('librarySearch').value.trim();
   if (!query) {
     libraryQuery = '';
@@ -3858,13 +4122,19 @@ $('librarySearch').addEventListener('input', () => {
 });
 $('openLibrary').onclick = () => {
   clearTimeout(librarySearchTimer);
-  $('librarySearch').value = libraryQuery = '';
-  $('libraryResults').innerHTML = '<div class="empty">Loading recently played songs...</div>';
+  libraryQuery = $('librarySearch').value.trim();
+  $('libraryResults').innerHTML = '<div class="empty">Loading songs...</div>';
   showModal('libraryModal');
   loadLibrary();
 };
-$('openPlaylist').onclick=()=>{showModal('playlistModal');loadPlaylists();};$('refresh').onclick=loadPlaylists;$('openSettings').onclick=async()=>{await refresh();showModal('settingsModal');};$('play').onclick=()=>control('play');$('stop').onclick=()=>control('stop');
-const sliderDefs = [['tempo','tempoVal',' BPM','tempo',1], ['transpose','transposeVal','','transpose',0], ['volume','volumeVal','%','volume',0], ['gain','gainVal',' dB','gain',1]];
+function showQueue() {
+  if (!token) return openLogin(true);
+  showModal('queueModal');
+  loadQueue();
+}
+$('openQueue').onclick = showQueue;
+$('openSettings').onclick=()=>showModal('settingsModal');$('play').onclick=()=>control('play');$('stop').onclick=()=>control('stop');
+const sliderDefs = [['volume','volumeVal','%','volume',0], ['gain','gainVal',' dB','gain',1]];
 const dragging = new Set();
 const pendingSliders = new Map();
 function showSliderValue(id, label, suffix, decimals) {
@@ -3872,13 +4142,17 @@ function showSliderValue(id, label, suffix, decimals) {
 }
 function bindSlider(id, showValue, commit) {
   const slider = $(id);
-  let queued = Promise.resolve();
+  const submit = queueControl(id, commit);
   slider.style.touchAction = 'none';
   slider.onpointerdown = () => dragging.add(id);
   slider.onpointerup = slider.onpointercancel = slider.onlostpointercapture = () => dragging.delete(id);
   slider.oninput = showValue;
-  slider.onchange = () => {
-    const request = {value: slider.valueAsNumber, expires: Infinity};
+  slider.onchange = () => submit(slider.valueAsNumber);
+}
+function queueControl(id, commit) {
+  let queued = Promise.resolve();
+  return value => {
+    const request = {value, expires: Infinity};
     pendingSliders.set(id, request);
     queued = queued.then(async () => {
       if (pendingSliders.get(id) !== request) return;
@@ -3886,6 +4160,47 @@ function bindSlider(id, showValue, commit) {
       else if (pendingSliders.get(id) === request) pendingSliders.delete(id);
     });
   };
+}
+const tempoInput = $('tempo');
+let bpm = 120, semitones = 0;
+const sendTempo = queueControl('tempo', value => control('tempo', value));
+const sendKey = queueControl('transpose', value => control('transpose', value));
+function changeTempo(value) {
+  const next = Math.max(30, Math.min(300, value));
+  tempoInput.value = String(next);
+  if (next === bpm) return;
+  bpm = next;
+  sendTempo(next);
+}
+tempoInput.oninput = () => { tempoInput.value = tempoInput.value.replace(/[^0-9]/g, ''); };
+tempoInput.onkeydown = event => { if (event.key === 'Enter') tempoInput.blur(); };
+tempoInput.onblur = () => {
+  if (!tempoInput.value || Number(tempoInput.value) === bpm) tempoInput.value = String(bpm);
+  else changeTempo(Number(tempoInput.value));
+};
+function showKey(label, enabled) {
+  $('keyLabel').textContent = label || (semitones ? (semitones > 0 ? '+' : '') + semitones + ' st' : '?');
+  $('transposeDown').disabled = !enabled || semitones <= -12;
+  $('transposeUp').disabled = !enabled || semitones >= 12;
+}
+for (const [suffix, delta] of [['Down', -1], ['Up', 1]]) {
+  $('tempo' + suffix).onclick = () => changeTempo(bpm + delta);
+  $('transpose' + suffix).onclick = () => {
+    semitones += delta;
+    showKey('', true);
+    sendKey(semitones);
+  };
+}
+function syncSteppers(c) {
+  tempoInput.disabled = $('tempoDown').disabled = $('tempoUp').disabled = !c.canTempo;
+  if (document.activeElement !== tempoInput && canRefreshSlider('tempo', Math.round(c.tempo), 0)) {
+    bpm = Math.round(c.tempo);
+    tempoInput.value = String(bpm);
+  }
+  if (canRefreshSlider('transpose', c.transpose, 0)) {
+    semitones = c.transpose;
+    showKey(c.keyLabel, c.canTranspose);
+  }
 }
 function canRefreshSlider(id, actual, tolerance) {
   if (dragging.has(id)) return false;
@@ -3905,7 +4220,44 @@ bindSlider('seek', () => {
 }, value => control('seek', value));
 function renderLine(line,index){if(line!==lineCache){$('current').replaceChildren();wordNodes=[];line.split(/(\s+)/).forEach(t=>{if(!t.trim()){$('current').append(document.createTextNode(t));return;}const n=document.createElement('span');n.textContent=t;$('current').append(n);wordNodes.push(n);});lineCache=line;}wordNodes.forEach((n,i)=>n.classList.toggle('word-highlight',index!=null&&i===index));}
 function beat(s){const rail=$('beatRail'),count=Math.max(1,Math.min(12,s.beatsPerBar||4));if(count!==beatCount){rail.replaceChildren();beatCount=count;for(let i=0;i<count;i++)rail.append(document.createElement('span'));}const active=s.playing?((Math.max(1,s.currentBeat||1)-1)%count):-1;[...rail.children].forEach((n,i)=>n.classList.toggle('beat-active',i===active));}
-async function refresh(){try{const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();if(s.fontFamily)document.documentElement.style.setProperty('--app-font',s.fontFamily);$('song').textContent=s.songTitle||'No song loaded';beat(s);$('upcoming').textContent=(s.nextLine||'').toUpperCase();renderLine((s.currentLine||'Get ready…').toUpperCase(),s.currentWordIndex);const order=(Math.max(1,s.currentLineNumber||1)%2===1)?'current-first':'upcoming-first';if(order!==lyricOrder){const anchor=document.querySelector('.progress');if(order==='current-first'){anchor.before($('current'));anchor.before($('upcoming'));}else{anchor.before($('upcoming'));anchor.before($('current'));}lyricOrder=order;}$('status').textContent=s.playing?'● PLAYING':'○ STOPPED';$('bar').style.width=(s.totalTicks?Math.min(100,s.currentTick/s.totalTicks*100):0)+'%';const duration=Number(s.totalSeconds||0),position=Number(s.currentSeconds||0);if(canRefreshSlider('seek',position,0.25)){$('seek').max=String(Math.max(1,duration));$('seek').value=String(Math.min(position,duration||1));$('seekVal').textContent=fmt(position)+' / '+fmt(duration);}if(s.controls){const c=s.controls;const values={tempo:Number(c.tempo),transpose:Number(c.transpose),volume:Number(c.volume),gain:Number(c.gain)};sliderDefs.forEach(([id,label,suffix,action,decimals])=>{if(canRefreshSlider(id,values[id],0.01)){if(Number.isFinite(values[id]))$(id).value=String(values[id]);showSliderValue(id,label,suffix,decimals);}});}}catch(e){$('status').textContent='Connection lost · retrying…';}finally{setTimeout(refresh,150);}}refresh();
+let upcomingTimer, previousNext, previousLater;
+function showUpcoming([next = '', later = ''] = [], count = 0, playlist = false) {
+  if (!next) count = 0;
+  const badge = $('openQueue');
+  const description = (playlist ? 'Open queue, playlist' : 'Open queue') + ': ' + count + (count === 1 ? ' song' : ' songs');
+  if (badge.title !== description) {
+    $('songCount').textContent = String(count);
+    badge.title = description;
+    badge.setAttribute('aria-label', description);
+  }
+  if (next === previousNext && later === previousLater) return;
+  previousNext = next;
+  previousLater = later;
+  clearInterval(upcomingTimer);
+  let showingLater = false;
+  function render() {
+    $('upcomingTitle').hidden = !next;
+    $('nextLabel').textContent = showingLater ? 'Later' : 'Next';
+    $('nextTitle').textContent = showingLater ? later : next;
+  }
+  render();
+  if (next && later) {
+    upcomingTimer = setInterval(() => {
+      showingLater = !showingLater;
+      render();
+    }, 5000);
+  }
+}
+async function refresh(){try{
+  const session = token;
+  const headers = session ? {Authorization: 'Bearer ' + session} : {};
+  const r = await fetch('/api/state', {cache:'no-store', headers});
+  const s = await r.json();
+  if (session && session === token) {
+    if (s.authorized === false) logout();
+    else if (s.authorized === true && !$('playerDock').classList.contains('unlocked')) finishLogin(session);
+  }
+  const playback=s.playing?'playing':'stopped';if($('playerDock').dataset.state!==playback)$('playerDock').dataset.state=playback;showUpcoming(s.upcomingSongs, s.songCount, s.playlistMode);if(s.fontFamily)document.documentElement.style.setProperty('--app-font',s.fontFamily);$('song').textContent=s.songTitle||'No song loaded';beat(s);$('upcoming').textContent=(s.nextLine||'').toUpperCase();renderLine((s.currentLine||'Get ready…').toUpperCase(),s.currentWordIndex);const order=(Math.max(1,s.currentLineNumber||1)%2===1)?'current-first':'upcoming-first';if(order!==lyricOrder){const anchor=$('status');if(order==='current-first'){anchor.before($('current'));anchor.before($('upcoming'));}else{anchor.before($('upcoming'));anchor.before($('current'));}lyricOrder=order;}$('status').textContent=s.playing?'● PLAYING':'○ STOPPED';$('bar').style.width=(s.totalTicks?Math.min(100,s.currentTick/s.totalTicks*100):0)+'%';const duration=Number(s.totalSeconds||0),position=Number(s.currentSeconds||0);if(canRefreshSlider('seek',position,0.25)){$('seek').max=String(Math.max(1,duration));$('seek').value=String(Math.min(position,duration||1));$('seekVal').textContent=fmt(position)+' / '+fmt(duration);}if(s.controls){const c=s.controls;syncSteppers(c);const values={volume:Number(c.volume),gain:Number(c.gain)};sliderDefs.forEach(([id,label,suffix,action,decimals])=>{if(canRefreshSlider(id,values[id],0.01)){if(Number.isFinite(values[id]))$(id).value=String(values[id]);showSliderValue(id,label,suffix,decimals);}});}}catch(e){delete $('playerDock').dataset.state;$('status').textContent='Connection lost · retrying…';}finally{setTimeout(refresh,150);}}refresh();
 </script></body></html>"##;
 
 fn derive_web_password(password: &str, salt: &[u8; 16]) -> String {
@@ -3913,6 +4265,48 @@ fn derive_web_password(password: &str, salt: &[u8; 16]) -> String {
     pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, 180_000, &mut output);
     output.iter().map(|b| format!("{:02x}", b)).collect()
 }
+fn verify_web_login(
+    password: &str,
+    db: &Mutex<Connection>,
+    sessions: &Arc<Mutex<HashMap<String, Instant>>>,
+) -> Result<String, u16> {
+    let credentials = |conn: &Connection| -> rusqlite::Result<(String, String)> {
+        conn.query_row(
+            "SELECT s.value, h.value FROM app_text_settings s, app_text_settings h
+             WHERE s.key='web_password_salt' AND h.key='web_password_hash'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    };
+    let stored = {
+        let conn = db.lock().map_err(|_| 500u16)?;
+        credentials(&conn).map_err(|_| 500u16)?
+    };
+    let salt = decode_hex_16(&stored.0).ok_or(500u16)?;
+    if derive_web_password(password, &salt) != stored.1 {
+        return Err(401);
+    }
+    // A password change during verification must invalidate this attempt too.
+    let conn = db.lock().map_err(|_| 500u16)?;
+    if credentials(&conn).map_err(|_| 500u16)? != stored {
+        return Err(401);
+    }
+    create_web_session(sessions).map_err(|_| 500)
+}
+
+fn respond_login(request: tiny_http::Request, result: Result<String, u16>) {
+    let (status, body) = match result {
+        Ok(token) => (200, json!({"ok":true,"token":token})),
+        Err(401) => (401, json!({"error":"Incorrect password"})),
+        Err(429) => (429, json!({"error":"Login busy. Try again shortly."})),
+        Err(_) => (500, json!({"error":"Login unavailable"})),
+    };
+    let response = Response::from_string(body.to_string()).with_status_code(status as u16)
+        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+        .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
+    let _ = request.respond(response);
+}
+
 fn decode_hex_16(value: &str) -> Option<[u8; 16]> {
     if value.len()!=32 { return None; } let mut out=[0u8;16];
     for i in 0..16 { out[i]=u8::from_str_radix(&value[i*2..i*2+2],16).ok()?; } Some(out)
@@ -3927,13 +4321,28 @@ fn web_session_valid(sessions:&Arc<Mutex<HashMap<String,Instant>>>,token:&str)->
     sessions.lock().map(|mut all|{all.retain(|_,t|t.elapsed()<Duration::from_secs(12*60*60));all.contains_key(token)}).unwrap_or(false)
 }
 #[tauri::command]
+fn decide_web_access(id: String, approved: bool, state: State<'_, AppState>) -> Result<(), String> {
+    state.web_access.lock().map_err(|_| "Web approval unavailable")?
+        .decide(&id, approved).map_err(str::to_owned)
+}
+
+#[tauri::command]
+fn deauthorize_all_web(state: State<'_, AppState>) -> Result<(), String> {
+    let mut access = state.web_access.lock().map_err(|_| "Web approval unavailable")?;
+    access.clear();
+    state.web_sessions.lock().map_err(|_| "Web session lock poisoned")?.clear();
+    Ok(())
+}
+
+#[tauri::command]
 fn change_web_password(new_password:String,state:State<'_,AppState>)->Result<String,String>{
     if new_password.len()<4 || new_password.len()>128{return Err("Password must be between 4 and 128 characters.".into());}
     let mut salt=[0u8;16];OsRng.fill_bytes(&mut salt);let salt_hex:String=salt.iter().map(|b|format!("{:02x}",b)).collect();
     let hash=derive_web_password(&new_password,&salt);let db=state.db.lock().map_err(|_|"Database lock poisoned".to_string())?;
     db.execute("INSERT INTO app_text_settings(key,value) VALUES('web_password_salt',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![salt_hex]).map_err(|e|e.to_string())?;
     db.execute("INSERT INTO app_text_settings(key,value) VALUES('web_password_hash',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![hash]).map_err(|e|e.to_string())?;
-    state.web_sessions.lock().map_err(|_|"Web session lock poisoned".to_string())?.clear();Ok("Web password changed. All web sessions were signed out.".into())
+    deauthorize_all_web(state.clone())?;
+    Ok("Web password changed. All web sessions were signed out.".into())
 }
 
 const MIDI_BRIDGE_APK_PATH: &str = "/downloads/gn-midi-bridge.apk";
@@ -3953,6 +4362,19 @@ fn generate_lan_qr(url: String, midi_bridge_download: Option<bool>) -> Result<St
 const DEFAULT_WEB_FONT: &str = "Inter, \"Segoe UI\", sans-serif";
 
 #[tauri::command]
+fn set_lan_controls(controls: LanControls, state: State<'_, AppState>) -> Result<(), String> {
+    *state.lan_controls.write().map_err(|_| "LAN controls lock poisoned".to_string())? = controls;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_lan_upcoming(queue: Vec<String>, titles: [String; 2], playlist_count: Option<usize>, state: State<'_, AppState>) -> Result<(), String> {
+    *state.lan_upcoming.write().map_err(|_| "LAN queue lock poisoned".to_string())? =
+        LanUpcoming { queue, titles, playlist_count };
+    Ok(())
+}
+
+#[tauri::command]
 fn set_lan_font(font: String, state: State<'_, AppState>) -> Result<(), String> {
     let families: HashMap<String, String> =
         serde_json::from_str(include_str!("../../src/appFonts.json")).map_err(|error| error.to_string())?;
@@ -3967,7 +4389,24 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
  let mut current=state.lan_server_port.lock().map_err(|_|"LAN server state lock poisoned".to_string())?;
  if let Some(existing)=*current{return Ok(format!("LAN server already running: http://{}:{}/",local_ipv4(),existing));}
  let server=Server::http(("0.0.0.0",port)).map_err(|e|format!("Could not start LAN server: {}",e))?;
- let live=Arc::clone(&state.live);let db=Arc::clone(&state.db);let sessions=Arc::clone(&state.web_sessions);let master_volume=Arc::clone(&state.master_volume);let output_gain_db=Arc::clone(&state.output_gain_db);let tempo_override=Arc::clone(&state.tempo_override);let current_transpose=Arc::clone(&state.current_transpose);let font_family=Arc::clone(&state.lan_font_family);
+ let playing = Arc::clone(&state.playing);
+ let access = Arc::clone(&state.web_access);
+ let upcoming = Arc::clone(&state.lan_upcoming);
+ let live=Arc::clone(&state.live);let db=Arc::clone(&state.db);let sessions=Arc::clone(&state.web_sessions);let master_volume=Arc::clone(&state.master_volume);let output_gain_db=Arc::clone(&state.output_gain_db);let controls=Arc::clone(&state.lan_controls);let font_family=Arc::clone(&state.lan_font_family);
+ // Keep password hashing off the request loop, with bounded work on mobile.
+ let (login_tx, login_rx) = std::sync::mpsc::sync_channel::<tiny_http::Request>(2);
+ let login_db = Arc::clone(&db);
+ let login_sessions = Arc::clone(&sessions);
+ thread::Builder::new().name("lan-login".into()).spawn(move || {
+     for mut request in login_rx {
+         let mut body = String::new();
+         let _ = request.as_reader().take(4096).read_to_string(&mut body);
+         let input: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+         let result = input.get("password").and_then(|v| v.as_str()).ok_or(401u16)
+             .and_then(|password| verify_web_login(password, &login_db, &login_sessions));
+         respond_login(request, result);
+     }
+ }).map_err(|error| error.to_string())?;
  thread::Builder::new().name("pixel-synth-lan-web".into()).spawn(move||{for mut request in server.incoming_requests(){
   let method=request.method().as_str().to_string();let url=request.url().to_string();
   let mut response=match(method.as_str(),url.as_str()){
@@ -3995,11 +4434,57 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
            .with_header(Header::from_bytes("Content-Disposition", "attachment; filename=\"GN Midi Bridge.exe\"").unwrap())
            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
    },
-   ("GET","/api/state")=>{let snapshot=live.read().ok().map(|v|v.clone()).unwrap_or_default();let tempo=tempo_override.lock().ok().and_then(|v|*v).unwrap_or(if snapshot.detected_tempo>0.0{snapshot.detected_tempo}else{120.0});let volume=master_volume.lock().map(|v|*v).unwrap_or(200);let gain=output_gain_db.lock().map(|v|*v).unwrap_or(0.0);let transpose=current_transpose.lock().map(|v|*v).unwrap_or(0);let body=serde_json::to_string(&json!({"fontFamily":font_family.read().map(|value|value.clone()).unwrap_or_else(|_|DEFAULT_WEB_FONT.into()),"songTitle":snapshot.song_title,"lyricsAvailable":snapshot.lyrics_available,"playing":snapshot.playing,"currentTick":snapshot.current_tick,"totalTicks":snapshot.total_ticks,"currentSeconds":snapshot.current_seconds,"totalSeconds":snapshot.total_seconds,"currentLine":snapshot.current_line,"nextLine":snapshot.next_line,"currentWord":snapshot.current_word,"currentLineNumber":snapshot.current_line_number,"totalLines":snapshot.total_lines,"detectedTempo":snapshot.detected_tempo,"currentBeat":snapshot.current_beat,"beatsPerBar":snapshot.beats_per_bar,"beatElapsedSeconds":snapshot.beat_elapsed_seconds,"beatDurationSeconds":snapshot.beat_duration_seconds,"currentWordIndex":snapshot.current_word_index,"nextHighlightSeconds":snapshot.next_highlight_seconds,"nextHighlightKind":snapshot.next_highlight_kind,"channelInstruments":snapshot.channel_instruments,"controls":{"tempo":tempo,"transpose":transpose,"volume":volume,"gain":gain}})).unwrap_or_else(|_|"{}".into());Response::from_string(body).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())},
-   ("POST","/api/login")=>{let mut body=String::new();let _=request.as_reader().read_to_string(&mut body);let v:serde_json::Value=serde_json::from_str(&body).unwrap_or_default();let pw=v.get("password").and_then(|x|x.as_str()).unwrap_or("");
-    let creds=db.lock().ok().and_then(|c|{let salt:String=c.query_row("SELECT value FROM app_text_settings WHERE key='web_password_salt'",[],|r|r.get(0)).ok()?;let hash:String=c.query_row("SELECT value FROM app_text_settings WHERE key='web_password_hash'",[],|r|r.get(0)).ok()?;Some((salt,hash))});
-    let valid=creds.and_then(|(salt,hash)|decode_hex_16(&salt).map(|s|derive_web_password(pw,&s)==hash)).unwrap_or(false);
-    if valid{match create_web_session(&sessions){Ok(token)=>Response::from_string(json!({"ok":true,"token":token}).to_string()),Err(_)=>Response::from_string("{}").with_status_code(500)}}else{Response::from_string("{\"ok\":false,\"error\":\"Incorrect password\"}").with_status_code(401)}},
+   ("GET","/api/state")=>{
+       let authorized = request.headers().iter().find(|h| h.field.equiv("Authorization"))
+           .and_then(|h| h.value.as_str().strip_prefix("Bearer "))
+           .is_some_and(|token| web_session_valid(&sessions, token));
+       let (titles, count, playlist) = upcoming.read().map(|data| (
+           data.titles.clone(), data.playlist_count.unwrap_or(data.queue.len()), data.playlist_count.is_some()
+       )).unwrap_or_default();
+       let snapshot=live.read().ok().map(|v|v.clone()).unwrap_or_default();let panel=controls.read().map(|c|c.clone()).unwrap_or_default();let volume=master_volume.lock().map(|v|*v).unwrap_or(200);let gain=output_gain_db.lock().map(|v|*v).unwrap_or(0.0);let body=serde_json::to_string(&json!({"fontFamily":font_family.read().map(|value|value.clone()).unwrap_or_else(|_|DEFAULT_WEB_FONT.into()),"authorized":authorized,"upcomingSongs":titles,"songCount":count,"playlistMode":playlist,"songTitle":snapshot.song_title,"lyricsAvailable":snapshot.lyrics_available,"playing":snapshot.playing,"currentTick":snapshot.current_tick,"totalTicks":snapshot.total_ticks,"currentSeconds":snapshot.current_seconds,"totalSeconds":snapshot.total_seconds,"currentLine":snapshot.current_line,"nextLine":snapshot.next_line,"currentWord":snapshot.current_word,"currentLineNumber":snapshot.current_line_number,"totalLines":snapshot.total_lines,"detectedTempo":snapshot.detected_tempo,"currentBeat":snapshot.current_beat,"beatsPerBar":snapshot.beats_per_bar,"beatElapsedSeconds":snapshot.beat_elapsed_seconds,"beatDurationSeconds":snapshot.beat_duration_seconds,"currentWordIndex":snapshot.current_word_index,"nextHighlightSeconds":snapshot.next_highlight_seconds,"nextHighlightKind":snapshot.next_highlight_kind,"channelInstruments":snapshot.channel_instruments,"controls":{"tempo":panel.tempo,"transpose":panel.transpose,"keyLabel":panel.key_label,"canTempo":panel.can_tempo,"canTranspose":panel.can_transpose,"volume":volume,"gain":gain}})).unwrap_or_else(|_|"{}".into());Response::from_string(body).with_header(Header::from_bytes("Cache-Control","private, no-store").unwrap()).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())},
+   ("POST", route @ ("/api/access/request" | "/api/access/status" | "/api/access/cancel")) => {
+       let key = request.headers().iter().find(|h| h.field.equiv("X-GNSynth-Request"))
+           .map(|h| h.value.as_str()).unwrap_or_default();
+       let result = match access.lock() {
+           Err(_) => json!({"error":"Web approval unavailable."}),
+           Ok(mut access) if route == "/api/access/request" && key == "new" => {
+               match access.start() {
+                   Err(message) => json!({"error":message}),
+                   Ok((id, code)) => {
+                       let address = request.remote_addr().map(|addr| addr.ip().to_string()).unwrap_or_default();
+                       let event = json!({"action":"request_access","id":id,"code":code,"address":address});
+                       if app.emit("lan-control", event).is_err() {
+                           access.clear();
+                           json!({"error":"Could not reach the app."})
+                       } else {
+                           json!({"id":id,"code":code})
+                       }
+                   }
+               }
+           }
+           Ok(mut access) if key.len() == 64 && route != "/api/access/request" => {
+               let cancel = route == "/api/access/cancel";
+               let result = access.poll(key, cancel, || create_web_session(&sessions));
+               if cancel {
+                   let _ = app.emit("lan-control", json!({"action":"cancel_access","id":key}));
+               }
+               result
+           }
+           _ => json!({"error":"Invalid request."}),
+       };
+       Response::from_string(result.to_string())
+           .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+           .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+   },
+   ("POST","/api/login") => {
+       use std::sync::mpsc::TrySendError;
+       match login_tx.try_send(request) {
+           Ok(()) => (),
+           Err(TrySendError::Full(req)) => respond_login(req, Err(429)),
+           Err(TrySendError::Disconnected(req)) => respond_login(req, Err(500)),
+       }
+       continue;
+   },
    ("GET","/api/library")=>{let token=request.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str().trim_start_matches("Bearer ").to_string()).unwrap_or_default();
     if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{let data=db.lock().ok().and_then(|c|{let mut q=c.prepare("SELECT title,path,number FROM library_song_catalog WHERE hidden=0 ORDER BY CASE WHEN number IS NULL THEN 1 ELSE 0 END, number, title COLLATE NOCASE").ok()?;let rows=q.query_map([],|r|Ok(json!({"title":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?,"number":r.get::<_,Option<String>>(2)?}))).ok()?;rows.collect::<Result<Vec<_>,_>>().ok()}).unwrap_or_default();Response::from_string(serde_json::to_string(&data).unwrap_or_else(|_|"[]".into())).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())}},
    ("GET","/api/recent-songs") => {
@@ -4016,8 +4501,20 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
            }
        }
    },
-   ("GET","/api/playlists")=>{let token=request.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str().trim_start_matches("Bearer ").to_string()).unwrap_or_default();
-    if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{let data=db.lock().ok().and_then(|c|{let mut q=c.prepare("SELECT id,name FROM playlists ORDER BY name").ok()?;let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).ok()?;let mut out=Vec::new();for row in rows{let(id,name)=row.ok()?;let mut sq=c.prepare("SELECT COALESCE(i.title,ps.song_path),ps.song_path FROM playlist_songs ps LEFT JOIN library_song_catalog i ON i.path=ps.song_path WHERE ps.playlist_id=?1 ORDER BY ps.id").ok()?;let songs=sq.query_map(params![id],|r|Ok(json!({"title":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?}))).ok()?.collect::<Result<Vec<_>,_>>().ok()?;out.push(json!({"id":id,"name":name,"songs":songs}));}Some(out)}).unwrap_or_default();Response::from_string(serde_json::to_string(&data).unwrap_or_else(|_|"[]".into())).with_header(Header::from_bytes(&b"Content-Type"[..],&b"application/json; charset=utf-8"[..]).unwrap())}},
+   ("GET","/api/queue") => {
+       let token = request.headers().iter().find(|header| header.field.equiv("Authorization"))
+           .map(|header| header.value.as_str().trim_start_matches("Bearer ")).unwrap_or_default();
+       if !web_session_valid(&sessions, token) {
+           Response::from_string("Unauthorized").with_status_code(401)
+       } else {
+           match upcoming.read() {
+               Ok(data) => Response::from_string(json!(&data.queue).to_string())
+                   .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
+                   .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+               Err(_) => Response::from_string("Queue unavailable").with_status_code(500),
+           }
+       }
+   },
    ("POST","/api/control")=>{
     let token=request.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str().trim_start_matches("Bearer ").to_string()).unwrap_or_default();
     if !web_session_valid(&sessions,&token){Response::from_string("Unauthorized").with_status_code(401)}else{
@@ -4045,7 +4542,7 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
           } else {
             match action.as_str(){
               "play"|"stop" => None,
-            "tempo" => if number.map(|x|x.is_finite() && (30.0..=300.0).contains(&x)).unwrap_or(false) {None} else {Some("Tempo must be between 30 and 300 BPM")},
+            "tempo" => if number.map(|x|x.is_finite() && x.fract()==0.0 && (30.0..=300.0).contains(&x)).unwrap_or(false) {None} else {Some("Tempo must be a whole number from 30 to 300 BPM")},
             "transpose" => if number.map(|x|x.is_finite() && x.fract()==0.0 && (-12.0..=12.0).contains(&x)).unwrap_or(false) {None} else {Some("Transpose must be a whole number from -12 to +12 semitones")},
             "volume" => if number.map(|x|x.is_finite() && x.fract()==0.0 && (0.0..=300.0).contains(&x)).unwrap_or(false) {None} else {Some("Master volume must be a whole number from 0 to 300 percent")},
             "gain" => if number.map(|x|x.is_finite() && (-12.0..=12.0).contains(&x)).unwrap_or(false) {None} else {Some("Output gain must be between -12 and +12 dB")},
@@ -4059,6 +4556,9 @@ fn start_lan_server(port:u16,state:State<'_,AppState>,app:tauri::AppHandle)->Res
             // Normalize legacy clients that sent a song path in `value` instead of `path`.
             if song_action {
               if let Some(song_path)=path_value { v["path"]=json!(song_path); v.as_object_mut().map(|o|o.remove("value")); }
+            }
+            if matches!(action.as_str(), "play" | "play_song" | "load") {
+                v["wasPlaying"] = json!(playing.load(Ordering::Acquire));
             }
             match app.emit("lan-control",v) {
               Ok(_) => Response::from_string("{\"ok\":true}"),
@@ -4719,6 +5219,9 @@ pub fn run() {
                 engine,
                 db,
                 web_sessions: Arc::new(Mutex::new(HashMap::new())),
+                web_access: Default::default(),
+                lan_controls: Default::default(),
+                lan_upcoming: Default::default(),
                 lan_font_family: Arc::new(RwLock::new(DEFAULT_WEB_FONT.into())),
                 lyrics,
                 live,
@@ -4748,7 +5251,7 @@ pub fn run() {
             set_monitor_mode_enabled, set_output_bus_volumes, set_monitor_metronome, schedule_monitor_metronome, cancel_monitor_metronome,
             load_soundfont, load_midi, detect_midi_key, play_midi, stop_midi, panic_midi, list_played_songs, list_recent_songs,
             engine_status, get_mixer_profile, save_mixer_profile, apply_mixer, export_all_song_states_file, import_all_song_states_file, export_playlists_file, import_playlists_file,
-            get_live_lyrics, get_midi_durations, start_lan_server, set_lan_font, generate_lan_qr, change_web_password, list_soundfonts, list_common_soundfont_programs, set_midi_tempo, set_channel_instrument_override,
+            get_live_lyrics, get_midi_durations, start_lan_server, set_lan_controls, set_lan_upcoming, set_lan_font, generate_lan_qr, decide_web_access, deauthorize_all_web, change_web_password, list_soundfonts, list_common_soundfont_programs, set_midi_tempo, set_channel_instrument_override,
             list_profiles, create_profile, rename_profile, delete_profile, switch_profile, export_profile_file, import_profile_file,
             seek_midi, set_midi_transpose, scan_midi_library, scan_shared_midi_library, scan_midi_zip, is_backend_ready, index_starter_library, get_indexed_library, manage_library_song,
             get_song_soundfont_profile, save_song_soundfont_profile, apply_song_soundfont_profile, get_percussion_soundfont, set_percussion_soundfont,

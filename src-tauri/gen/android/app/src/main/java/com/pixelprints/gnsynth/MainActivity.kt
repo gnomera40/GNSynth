@@ -43,9 +43,7 @@ import androidx.lifecycle.Lifecycle
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -659,6 +657,9 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
+    fun getStarterDownloadPercent(): Int = starterDownload.savedPercent()
+
+    @JavascriptInterface
     fun downloadStarterLibrary(callbackId: String) {
       val cancelled = AtomicBoolean()
       if (!starterLibraryDownload.compareAndSet(null, cancelled)) {
@@ -911,6 +912,18 @@ class MainActivity : TauriActivity() {
 
   private fun starterLibraryFile() = File(filesDir, "GNSynth/Bundled MIDI/starter-library.zip")
 
+  private val starterPartial by lazy { File(starterLibraryFile().absolutePath + ".part") }
+  private val starterDownload by lazy {
+    StarterDownload(
+      starterPartial,
+      503_565_543L,
+      "8bb03c3316e6a134645940a46884fbc1a9cceb1c59f6d900f096172369e67a7a"
+    ) {
+      URL("https://github.com/gnomera40/GNSynth/releases/download/starter-library-v1/starter-library.zip")
+        .openConnection() as HttpsURLConnection
+    }
+  }
+
   private fun downloadStarterArchive(cancelled: AtomicBoolean): File? = synchronized(MainActivity::class.java) {
     if (cancelled.get()) return@synchronized null
     val archive = starterLibraryFile()
@@ -918,53 +931,14 @@ class MainActivity : TauriActivity() {
     if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
       throw IOException("Could not create the starter library folder.")
     }
-    val pending = File(directory, "starter-library.zip.part")
-    pending.delete()
-    val expectedBytes = 503_565_543L
-    if (directory.usableSpace < expectedBytes) throw IOException("Free at least 504 MB to download the starter library.")
-    val expectedHash = "8bb03c3316e6a134645940a46884fbc1a9cceb1c59f6d900f096172369e67a7a"
-    val url = URL("https://github.com/gnomera40/GNSynth/releases/download/starter-library-v1/starter-library.zip")
-    val connection = url.openConnection() as HttpsURLConnection
-    connection.connectTimeout = 15_000
-    connection.readTimeout = 15_000
-    try {
-      if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-        throw IOException("GitHub could not serve the starter library. Try again later.")
+    val verified = starterDownload.fetch(cancelled) { percent ->
+      runOnUiThread {
+        pickerWebView?.evaluateJavascript("window.__gnsynthStarterLibraryProgress?.($percent)", null)
       }
-      val digest = MessageDigest.getInstance("SHA-256")
-      var total = 0L
-      var lastPercent = 0
-      connection.inputStream.use { source ->
-        pending.outputStream().use { output ->
-          val buffer = ByteArray(128 * 1024)
-          while (!cancelled.get()) {
-            val count = source.read(buffer)
-            if (count < 0) break
-            total += count
-            if (total > expectedBytes) throw IOException("The starter library download is larger than expected.")
-            digest.update(buffer, 0, count)
-            output.write(buffer, 0, count)
-            val percent = (total * 100 / expectedBytes).toInt()
-            if (percent != lastPercent) {
-              lastPercent = percent
-              runOnUiThread {
-                pickerWebView?.evaluateJavascript("window.__gnsynthStarterLibraryProgress?.($percent)", null)
-              }
-            }
-          }
-        }
-      }
-      if (cancelled.get()) return@synchronized null
-      val hash = digest.digest().joinToString("") { "%02x".format(it) }
-      if (total != expectedBytes || hash != expectedHash) {
-        throw IOException("The starter library download could not be verified. Try again.")
-      }
-      android.system.Os.rename(pending.absolutePath, archive.absolutePath)
-      archive
-    } finally {
-      connection.disconnect()
-      pending.delete()
     }
+    if (!verified || cancelled.get()) return@synchronized null
+    android.system.Os.rename(starterPartial.absolutePath, archive.absolutePath)
+    archive
   }
 
   private fun copyMidiZip(uri: Uri): String {

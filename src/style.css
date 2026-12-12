@@ -7311,7 +7311,8 @@ input[type="range"].guarded-range { touch-action: none !important; }
   gap: 12px;
 }
 .update-download-meter { display: grid; flex: 1; min-width: 0; gap: 5px; font-size: 12px; }
-.update-download-meter progress { width: 100%; height: 8px; accent-color: var(--orange-fill); }
+.update-download-meter progress { width: 100%; height: 8px; accent-color: #3188df; }
+.update-download-meter small { font-size: 11px; font-variant-numeric: tabular-nums; }
 .update-download-progress .btn { margin: 0; min-height: 36px; }
 .app-updates-actions {
   display: flex;
@@ -8855,7 +8856,7 @@ body { min-width: min(320px, 100%); }
   @starting-style {
     .song-actions-expand.is-open { grid-template-rows: 0fr; opacity: 0; }
   }
-  .playback-dock.player-transport { transition: background-color 220ms ease; }
+  .playback-dock.player-transport { transition: background-color 220ms ease, box-shadow 240ms ease; }
 }
 
 .preferences-qr-dialog {

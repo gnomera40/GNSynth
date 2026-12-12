@@ -343,19 +343,51 @@
     background: var(--hover) !important;
   }
 }
-:root[data-theme] :is(.top-playback-dock, .playback-dock).status-playing {
-  background: var(--success-panel) !important;
+:root[data-theme] .top-playback-dock {
+  border-bottom: 0 !important;
 }
-:root[data-theme] .top-playback-dock.status-playing {
-  border-bottom-color: var(--success) !important;
+:root:is([data-theme="light"], [data-theme="aosp-light"]) {
+  --playing-panel: #a5e6be;
+  --stopped-panel: #ffbaba;
+  --playing-glow: #07964e59;
+  --stopped-glow: #dc354559;
+}
+:root[data-theme] :is(.top-playback-dock, .playback-dock).status-playing {
+  background: var(--playing-panel, var(--success-panel)) !important;
+  --dock-glow: var(--playing-glow, #0b6b3c44);
 }
 :root[data-theme] :is(.top-playback-dock, .playback-dock).status-stopped {
-  background: var(--danger-panel) !important;
+  background: var(--stopped-panel, var(--danger-panel)) !important;
+  --dock-glow: var(--stopped-glow, #8e202b44);
 }
-:root[data-theme] .top-playback-dock.status-stopped {
-  border-bottom-color: var(--danger) !important;
+:root[data-theme] .playback-dock:is(.status-playing, .status-stopped, .status-downloading) {
+  box-shadow: 0 -8px 28px var(--dock-glow);
 }
 :root[data-theme="amoled"] :is(.top-playback-dock, .playback-dock) { background: var(--surface) !important; }
+:root[data-theme] :is(.top-playback-dock, .playback-dock).status-downloading {
+  --download-panel: #162f50;
+  --download-fill: #65baff;
+  background: var(--download-panel) !important;
+  --dock-glow: #187bdd44;
+}
+:root:is([data-theme="light"], [data-theme="aosp-light"]) :is(.top-playback-dock, .playback-dock).status-downloading {
+  --download-panel: #dcecff;
+  --download-fill: #1265bc;
+}
+:root[data-theme] .playback-dock.status-downloading .dock-song-progress > span {
+  background: var(--download-fill) !important;
+}
+.lyrics-download-status {
+  margin-top: 6px;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  color: #8acbff;
+}
+:root:is([data-theme="light"], [data-theme="aosp-light"]) .lyrics-download-status {
+  color: #125ba3;
+}
 :root[data-theme] :is(.top-dock-state, .confirm-dialog h2, .queue-track-title) { color: var(--text); }
 :root[data-theme] .confirm-dialog p { color: var(--muted); }
 :root[data-theme] .confirm-dialog-kicker { color: var(--accent); }
